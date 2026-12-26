@@ -62,6 +62,18 @@ status_matches '.state == "active_timed" and .remaining_secs + .elapsed_secs == 
 run_prompt '  30m  '
 status_matches '.state == "active_timed" and .remaining_secs + .elapsed_secs == 1800'
 "$BIN" end
+status_matches '.state == "idle" and .prefs.allow_display_sleep == true'
+for input in '--keep-display' '  --keep-display  '; do
+    if run_prompt "$input" 2>"$TMP/prompt-error"; then
+        echo "prompt accepted an option as a duration" >&2
+        exit 1
+    fi
+    grep -Fxq "okiro: invalid duration '--keep-display'" "$TMP/prompt-error"
+    status_matches '.state == "idle" and .prefs.allow_display_sleep == true'
+done
+run_prompt indefinite
+status_matches '.state == "active_indefinite"'
+"$BIN" end
 run_prompt '1h30m'
 status_matches '.state == "active_timed" and .remaining_secs + .elapsed_secs == 5400'
 stop_daemon INT
