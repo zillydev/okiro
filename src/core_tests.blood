@@ -277,3 +277,67 @@ test "unrestored startup orphan remains visible until helper access returns" {
         assert_clean()
     }
 }
+
+test "external restoration clears a removed helper's active override" {
+    provide { InMemory } {
+        SimulationControl.configure(Simulation { helper: true })
+        let c = Controller.startup()
+        c.dispatch(.SetLidMode(.Battery))
+        c.dispatch(.StartIndefinite)
+        assert c.disable_sleep_active
+        let removed = SimulationControl.inspect()
+        removed.helper = false
+        removed.disabled = false
+        SimulationControl.configure(removed)
+        c.dispatch(.SetHelperAvailable(false))
+        assert c.power_ok && !c.disable_sleep_active && c.system_sleep_id.is_some()
+        assert c.shutdown()
+        assert_clean()
+    }
+}
+
+test "a failed restore with an unknown outcome stays pending until confirmed off" {
+    provide { InMemory } {
+        SimulationControl.configure(Simulation { helper: true })
+        let c = Controller.startup()
+        c.dispatch(.SetLidMode(.Battery))
+        c.dispatch(.StartIndefinite)
+        let unavailable = SimulationControl.inspect()
+        unavailable.fail_restore = true
+        unavailable.fail_read = true
+        SimulationControl.configure(unavailable)
+        c.dispatch(.End)
+        assert !c.power_ok && c.disable_sleep_active
+        assert !c.shutdown()
+        unavailable = SimulationControl.inspect()
+        unavailable.fail_read = false
+        unavailable.disabled = false
+        SimulationControl.configure(unavailable)
+        assert c.shutdown()
+        assert_clean()
+    }
+}
+
+test "startup clears a possible orphan when the initial read fails" {
+    provide { InMemory } {
+        SimulationControl.configure(Simulation { helper: true, disabled: true, fail_read: true })
+        let c = Controller.startup()
+        assert c.power_ok && !c.disable_sleep_active
+        assert SimulationControl.inspect().changes == [false]
+        assert_clean()
+    }
+}
+
+test "unknown startup state without helper stays pending until a successful read" {
+    provide { InMemory } {
+        SimulationControl.configure(Simulation { fail_read: true })
+        let c = Controller.startup()
+        assert !c.power_ok && c.disable_sleep_active
+        let known = SimulationControl.inspect()
+        known.fail_read = false
+        SimulationControl.configure(known)
+        c.dispatch(.Tick(1))
+        assert c.power_ok && !c.disable_sleep_active
+        assert_clean()
+    }
+}

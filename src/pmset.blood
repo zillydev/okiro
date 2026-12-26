@@ -2,16 +2,23 @@ namespace okiro
 
 pub service SystemSleepControl {
     fn is_helper_available() -> bool;
-    fn read_sleep_disabled() -> bool;
+    fn read_sleep_disabled() -> Option<bool>;
     fn set_disable_sleep(enabled: bool) -> bool;
 }
 
-priv fn sleep_disabled(output: str) -> bool {
+priv fn sleep_disabled(output: str) -> Option<bool> {
     for line in output.lines() {
         let fields = std.text.split_whitespace(line)
-        if fields.len() == 2 && fields[0] == "SleepDisabled" { return fields[1] == "1" }
+        if fields.is_empty() || fields[0] != "SleepDisabled" { continue }
+        if fields.len() != 2 { return .None }
+        return match fields[1] {
+            "1" => .Some(true)
+            "0" => .Some(false)
+            _ => .None
+        }
     }
-    false
+    // macOS omits the setting when the override is unset.
+    .Some(false)
 }
 
 priv fn helper_installed() -> bool needs { std.sys.Fs } {
@@ -38,9 +45,9 @@ pub layer SystemSleepControl.Mac: SystemSleepControl needs { std.sys.Env, std.sy
 
     fn is_helper_available() -> bool { dry || helper_installed() }
 
-    fn read_sleep_disabled() -> bool {
-        if dry { return simulated.with_mutex { mut value => value } }
-        let .Some(output) = run_power_command("/usr/bin/pmset", ["-g"]) else { return false }
+    fn read_sleep_disabled() -> Option<bool> {
+        if dry { return .Some(simulated.with_mutex { mut value => value }) }
+        let output = run_power_command("/usr/bin/pmset", ["-g"])?
         sleep_disabled(output)
     }
 

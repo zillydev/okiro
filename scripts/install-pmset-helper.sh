@@ -28,6 +28,10 @@ esac
 
 [ "$(id -u)" -eq 0 ] || { usage >&2; exit 1; }
 if [ "$1" = --uninstall ]; then
+    if ! /usr/bin/pmset -a disablesleep 0; then
+        echo "Cannot restore system sleep. Keeping $rule in place." >&2
+        exit 1
+    fi
     rm -f "$rule"
     echo "Removed $rule"
     exit 0

@@ -25,9 +25,13 @@ priv fn reconcile_id(mut slot: Option<u32>, kind: AssertionKind, want: bool) -> 
     true
 }
 
+priv fn sleep_may_be_disabled() -> bool needs { SystemSleepControl } {
+    SystemSleepControl.read_sleep_disabled() != .Some(false)
+}
+
 priv fn restore_sleep(mut c: Controller) -> bool needs { SystemSleepControl } {
     if !c.disable_sleep_active { return true }
-    if !SystemSleepControl.set_disable_sleep(false) { return false }
+    if !SystemSleepControl.set_disable_sleep(false) && sleep_may_be_disabled() { return false }
     c.disable_sleep_active = false
     true
 }
@@ -43,11 +47,12 @@ priv fn reconcile_power(mut c: Controller) -> bool needs { PowerAssertions, Syst
         let restored = restore_sleep(mut c)
         return restored && assertions_ok
     }
-    if !c.disable_sleep_active {
+    // A pending restore is not proof that the override is still enabled.
+    if !c.disable_sleep_active || !c.power_ok {
         if !SystemSleepControl.set_disable_sleep(true) {
             c.state.helper_available = false
             // A timeout can arrive after the system has accepted the write.
-            c.disable_sleep_active = SystemSleepControl.read_sleep_disabled()
+            c.disable_sleep_active = sleep_may_be_disabled()
             return restore_sleep(mut c)
         }
         c.disable_sleep_active = true
@@ -77,7 +82,7 @@ pub fn Controller.startup() -> Controller
         prefs: stored.prefs, stats: stored.stats,
         helper_available: SystemSleepControl.is_helper_available()
     }
-    let orphan = SystemSleepControl.read_sleep_disabled()
+    let orphan = sleep_may_be_disabled()
     let (idle, recovery) = step(move state, .StartupRecover(orphan))
     let c = Controller { state: idle, disable_sleep_active: recovery.clear_disable_sleep_orphan }
     c.power_ok = reconcile_power(mut c)

@@ -88,11 +88,12 @@ test "state path resolves explicit override, environment, then home" {
     }
 }
 
-test "pmset output matches only the complete SleepDisabled setting" {
-    assert sleep_disabled("System-wide power settings:\n SleepDisabled\t 1\n sleep 0\n")
-    assert !sleep_disabled(" SleepDisabled 0\n")
-    assert !sleep_disabled("NoSleepDisabled 1\nSleepDisabled 10\n")
-    assert !sleep_disabled("sleep 1")
+test "pmset distinguishes enabled, unset and unreadable sleep settings" {
+    assert sleep_disabled("System-wide power settings:\n SleepDisabled\t 1\n sleep 0\n") == .Some(true)
+    assert sleep_disabled(" SleepDisabled 0\n") == .Some(false)
+    assert sleep_disabled("NoSleepDisabled 1\nsleep 1") == .Some(false)
+    assert sleep_disabled("SleepDisabled 10\n").is_none()
+    assert sleep_disabled("SleepDisabled\n").is_none()
 }
 
 test "dry system sleep control keeps changes in memory without a host process" {
@@ -100,11 +101,11 @@ test "dry system sleep control keeps changes in memory without a host process" {
         std.sys.Env.Test.set("OKIRO_DRY_PMSET", "1")
         provide { SystemSleepControl.Mac } {
             assert SystemSleepControl.is_helper_available()
-            assert !SystemSleepControl.read_sleep_disabled()
+            assert SystemSleepControl.read_sleep_disabled() == .Some(false)
             assert SystemSleepControl.set_disable_sleep(true)
-            assert SystemSleepControl.read_sleep_disabled()
+            assert SystemSleepControl.read_sleep_disabled() == .Some(true)
             assert SystemSleepControl.set_disable_sleep(false)
-            assert !SystemSleepControl.read_sleep_disabled()
+            assert SystemSleepControl.read_sleep_disabled() == .Some(false)
         }
     }
 }

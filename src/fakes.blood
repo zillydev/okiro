@@ -4,6 +4,7 @@ pub struct Simulation {
     pub battery: BatterySnapshot = BatterySnapshot {}
     pub helper: bool = false
     pub disabled: bool = false
+    pub fail_read: bool = false
     pub fail_enable: bool = false
     pub fail_restore: bool = false
     pub fail_save: bool = false
@@ -57,7 +58,9 @@ pub layer InMemory: PowerAssertions, BatteryMonitor, SystemSleepControl, StateSt
 
     fn snapshot() -> BatterySnapshot { state.with_mutex { mut s => s.battery } }
     fn is_helper_available() -> bool { state.with_mutex { mut s => s.helper } }
-    fn read_sleep_disabled() -> bool { state.with_mutex { mut s => s.disabled } }
+    fn read_sleep_disabled() -> Option<bool> {
+        state.with_mutex { mut s => if s.fail_read { Option<bool>.None } else { Option.Some(s.disabled) } }
+    }
 
     fn set_disable_sleep(enabled: bool) -> bool {
         state.with_mutex { mut s =>
