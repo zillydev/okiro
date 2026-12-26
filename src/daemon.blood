@@ -31,6 +31,12 @@ priv fn advance(mut c: Engine, mut anchor: u64, now: u64, timer_event: bool)
     c.tick(elapsed)
 }
 
+priv fn reload(mut c: Engine, mut anchor: u64, now: u64)
+    needs { ConfigStore, BatteryMonitor, PowerAssertions, SystemSleepControl, LidSensor, AlarmPlayer, BarSink } {
+    advance(mut c, mut anchor, now, false)
+    c.reload_config()
+}
+
 fn run_daemon(socket: str, config: str) -> Reply
     needs { LocalIpc, std.sys.Stdio, std.sys.Env, std.sys.Fs, ConfigStore, PowerAssertions, BatteryMonitor, SystemSleepControl, LidSensor, AlarmPlayer, BarSink } {
     let opened = LocalIpc.open_server(socket, config)
@@ -59,13 +65,13 @@ fn run_daemon(socket: str, config: str) -> Reply
             break
         }
         if event == -2 { break }
-        if event == -3 {
-            c.poll_power()
-        } else if event == -4 {
-            c.reload_config()
+        if event == -4 {
+            reload(mut c, mut anchor, LocalIpc.now_ns())
             report_config_error(c)
+        } else {
+            if event == -3 { c.poll_power() }
+            advance(mut c, mut anchor, LocalIpc.now_ns(), event == 0)
         }
-        advance(mut c, mut anchor, LocalIpc.now_ns(), event == 0)
         let response = Reply {}
         if event > 0 {
             let was_idle = !c.state.session.active()

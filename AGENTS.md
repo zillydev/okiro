@@ -30,7 +30,7 @@ The Makefile uses `$HOME/.blood/bin/blood` and prepends its directory to `PATH`.
 
 ## Verification
 
-The [safety model](src/safety_tests.blood) checks all 31 actions at each of 35,424 reachable states. The [countdown model](src/timer_tests.blood) checks progress and conformance for one through sixty seconds. The [engine tests](src/core_tests.blood) track actual fake assertion handles, sleep restoration, warning playback and reload errors. The [config proof](scripts/proofs/config-reload.sh) exercises editor saves and invalid edits against the release binary.
+The [safety model](src/safety_tests.blood) checks all 31 actions at each of 38,880 reachable states. The [countdown model](src/timer_tests.blood) checks progress and conformance for one through sixty seconds. The [engine tests](src/core_tests.blood) track actual fake assertion handles, sleep restoration, warning playback and reload errors. The [config proof](scripts/proofs/config-reload.sh) exercises editor saves and invalid edits against the release binary.
 
 The [lid proof](scripts/proofs/lid-alarm.sh) checks muted triggers and cancellation. The [audio proof](scripts/proofs/alarm-audio.sh) links against a simulated queue and checks the generated samples and worker lifetime. The [lifecycle proof](scripts/proofs/daemon-lifecycle.sh) checks atomic snapshots, recovery from failed writes and operation with only a socket.
 

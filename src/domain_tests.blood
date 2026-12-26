@@ -61,8 +61,8 @@ test "repeat edits preserve unchanged deadlines and schedule full intervals afte
     assert opened.alarm == .Quiet && cancel_once.cancel_alarm
     let config = Config { lid_warning_repeat: .Every(5) }
     let (armed, reload) = step(waiting, .ReloadConfig(config))
-    assert armed.alarm == .Armed(5) && reload == Effects {}
-    let (early, tick) = step(armed, .Tick(4))
+    assert armed.alarm == .Armed(6) && reload == Effects {}
+    let (early, tick) = step(armed, .Tick(5))
     let (same, _) = step(early, .ReloadConfig(config))
     assert same.alarm == .Armed(1) && tick == Effects {}
     let (due, repeat) = step(same, .Tick(1))
@@ -70,7 +70,7 @@ test "repeat edits preserve unchanged deadlines and schedule full intervals afte
     let (delayed, burst) = step(due, .Tick(17))
     assert burst.trigger_alarm && delayed.alarm_count == 3 && delayed.alarm == .Armed(3)
     let (changed, reset) = step(delayed, .ReloadConfig(Config { lid_warning_repeat: .Every(9) }))
-    assert changed.alarm == .Armed(9) && reset == Effects {}
+    assert changed.alarm == .Armed(10) && reset == Effects {}
     let (off, disarm) = step(changed, .ReloadConfig(Config { lid_warning_repeat: .Off }))
     assert off.alarm == .Warned && disarm == Effects {}
     let (muted, cancel_burst) = step(off, .ReloadConfig(Config { lid_warning_sound: false }))
@@ -100,8 +100,10 @@ test "expiry, cutoff, recovery, shutdown and opening cancel a pending repeat" {
 test "warning counter and session clock saturate independently of the repeat timer" {
     let (active, _) = step(DomainState { alarm_count: MAX_SECS - 1 }, .QuickToggle)
     let (armed, _) = step(active, .LidUpdate(true))
-    let (later, _) = step(armed, .Tick(MAX_SECS))
-    let (again, effects) = step(later, .Tick(3600))
+    let (longest, reset) = step(armed, .ReloadConfig(Config { lid_warning_repeat: .Every(MAX_SECS) }))
+    assert longest.alarm == .Armed(MAX_SECS) && reset == Effects {}
+    let (later, _) = step(longest, .Tick(MAX_SECS))
+    let (again, effects) = step(later, .Tick(MAX_SECS))
     assert effects.trigger_alarm && again.alarm_count == MAX_SECS && again.now_secs == MAX_SECS
     assert again.session == .ActiveIndefinite { started_at: 0, elapsed_secs: MAX_SECS }
 }
@@ -135,7 +137,7 @@ test "proof reload preserves arbitrary session clocks and reschedules only chang
         edited.lid_warning_repeat = .Every(other)
         let (changed, reset) = step(same.clone(), .ReloadConfig(edited))
         keep == Effects {} && reset == Effects {} && same.session == session && changed.session == session &&
-            same.alarm == .Armed(period - dt % period) && changed.alarm == .Armed(other) &&
+            same.alarm == .Armed(period - dt % period) && changed.alarm == .Armed(other + 1) &&
             same.alarm_count == count && changed.alarm_count == count && changed.now_secs == dt
     }
 }

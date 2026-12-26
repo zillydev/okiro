@@ -4,7 +4,7 @@ namespace okiro
 priv enum Fault {
     Clean, Leak, Disable, Orphan, IgnoreCutoff, CutOnAc, CutAtZero, Reload, ResetClock, Label, Color,
     ToggleAlarm, ClosedStart, IdleAlarm, MissClose, EarlyRepeat, MissRepeat, ExpiredAlarm,
-    MissOpen, MissEnd, MissMute, Reschedule, DoubleCount
+    MissOpen, MissEnd, MissMute, Reschedule, EarlyReload, DoubleCount
 }
 
 @derive(Copy)
@@ -85,7 +85,9 @@ priv fn alarm_ok(s: DomainState, action: Action, next: DomainState, effects: Eff
         expected = .Warned
         if next.config.lid_warning_repeat is .Every(period) {
             let left = period
-            if s.alarm is .Armed(rem) && next.config.lid_warning_repeat == s.config.lid_warning_repeat {
+            if action is .ReloadConfig(_) && next.config.lid_warning_repeat != s.config.lid_warning_repeat {
+                left = period + 1
+            } else if s.alarm is .Armed(rem) {
                 left = rem
             }
             // The oracle advances one second at a time, independently of the production modulo calculation.
@@ -141,6 +143,9 @@ priv fn mutate(fault: Fault, s: DomainState, a: Action, mut next: DomainState, m
         .MissEnd if next.session == .Idle && s.alarm != .Quiet => effects.cancel_alarm = false
         .MissMute if a is .ReloadConfig(_) && !next.config.lid_warning_sound && s.alarm != .Quiet => effects.cancel_alarm = false
         .Reschedule if a is .ReloadConfig(_) && s.alarm == .Warned && next.alarm is .Armed(_) => next.alarm = .Warned
+        .EarlyReload if a is .ReloadConfig(_) && next.config.lid_warning_repeat != s.config.lid_warning_repeat => {
+            if next.alarm is .Armed(left) { next.alarm = .Armed(left - 1) }
+        }
         .DoubleCount if effects.trigger_alarm => next.alarm_count = next.alarm_count + 1
         _ => {}
     }
@@ -234,10 +239,10 @@ impl verify.Model<Node, Action> for Safety {
 test "proof reachable sessions obey assertion, sleep, battery, alarm, reload and icon invariants" {
     let spec = verify.spec<Safety, Node, Action>(Safety {})
     let graph = spec.explore(.{ name: "sessions" })
-    // Each of 24 policies has 21 battery cases at idle and 18 when active.
-    // Lid and alarm variants number 12 idle, 18 indefinite and 15, 17, 18 as the timed session advances.
-    assert graph.states_len() == 35424
-    assert graph.generated_edges() == 35424 * 31
+    // Each active session phase includes one extra countdown value per positive repeat interval.
+    // 24 policies × (21 battery cases × 12 idle variants + 18 × (20 indefinite + 17 + 19 + 20 timed)).
+    assert graph.states_len() == 38880
+    assert graph.generated_edges() == 38880 * 31
 }
 
 priv fn reject(fault: Fault, op: str, reason: str) needs { std.test.Asserts } {
@@ -261,7 +266,7 @@ test "proof mutations expose assertion leaks, unsafe restoration, cutoff, reload
 
 test "proof mutations expose false, missed, mistimed, uncanceled and miscounted alarms" {
     for fault in [Fault.ToggleAlarm, .ClosedStart, .IdleAlarm, .MissClose, .EarlyRepeat,
-        .MissRepeat, .ExpiredAlarm, .MissOpen, .MissEnd, .MissMute, .Reschedule, .DoubleCount] {
+        .MissRepeat, .ExpiredAlarm, .MissOpen, .MissEnd, .MissMute, .Reschedule, .EarlyReload, .DoubleCount] {
         reject(fault, "step", "alarm")
     }
 }

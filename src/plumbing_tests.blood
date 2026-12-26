@@ -56,3 +56,38 @@ test "monotonic tick preserves fractional seconds and catches up after a delay" 
         assert c.shutdown()
     }
 }
+
+test "a save that restarts the repeat waits a full interval from the save" {
+    provide { InMemory } {
+        SimulationControl.configure(Simulation { config_text: "{\"lid_warning_repeat\":\"off\"}" })
+        let c = Engine.startup()
+        let origin = 400000000u64
+        let anchor = origin
+        c.toggle()
+        set_sensor(true)
+        advance(mut c, mut anchor, origin + 1000000000, true)
+        assert SimulationControl.inspect().alarm_triggers == 1 && c.state.alarm == .Warned
+
+        let settings = SimulationControl.inspect()
+        settings.config_text = "{\"lid_warning_repeat\":\"2s\"}"
+        SimulationControl.configure(settings)
+        reload(mut c, mut anchor, origin + 1700000000)
+        advance(mut c, mut anchor, origin + 2000000000, true)
+        assert SimulationControl.inspect().alarm_triggers == 1
+        advance(mut c, mut anchor, origin + 3000000000, true)
+        assert SimulationControl.inspect().alarm_triggers == 1
+        advance(mut c, mut anchor, origin + 4000000000, true)
+        assert SimulationControl.inspect().alarm_triggers == 2
+
+        settings = SimulationControl.inspect()
+        settings.config_text = "{\"lid_warning_repeat\":\"1s\"}"
+        SimulationControl.configure(settings)
+        reload(mut c, mut anchor, origin + 5500000000)
+        assert SimulationControl.inspect().alarm_triggers == 2 && anchor == origin + 5000000000
+        advance(mut c, mut anchor, origin + 6000000000, true)
+        assert SimulationControl.inspect().alarm_triggers == 2
+        advance(mut c, mut anchor, origin + 7000000000, true)
+        assert SimulationControl.inspect().alarm_triggers == 3
+        assert c.shutdown()
+    }
+}

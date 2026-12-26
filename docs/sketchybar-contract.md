@@ -52,7 +52,7 @@ The daemon reads one JSON object at startup and watches the file and its directo
 
 Durations combine integer hours, minutes and seconds in descending order without spaces, for example `5s`, `10m` and `1h30m`. The total must fit in an unsigned 64-bit number of seconds. Duplicate or unknown keys, invalid values, malformed JSON and read failures produce an error and preserve the last valid settings. A successful save reconciles power and warning policy without resetting the session clock.
 
-The sensor samples the lid at startup, before starting a session and on each one-second tick. Starting with a closed lid stays quiet until the lid opens and closes again. A warning consists of three dual-tone pulses on the default audio output. Output volume and mute settings apply. Opening the lid, ending a session or disabling warnings cancels playback. After a warning, changing the repeat interval starts a full interval without an immediate burst.
+The sensor samples the lid at startup, before starting a session and on each one-second tick. Starting with a closed lid stays quiet until the lid opens and closes again. A warning consists of three dual-tone pulses on the default audio output. Output volume and mute settings apply. Opening the lid, ending a session or disabling warnings cancels playback. After a warning, enabling repeats or changing `lid_warning_repeat` to a new duration makes the next burst wait at least that long from the save, rounded up to the next one-second tick.
 
 ## Environment
 

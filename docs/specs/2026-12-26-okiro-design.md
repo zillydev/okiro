@@ -58,7 +58,7 @@ stateDiagram-v2
     Warned --> Quiet: Open, disable warnings or end / cancel
 ```
 
-A closed lid alone never arms the alarm. Starting closed and enabling warnings while closed stay quiet until a fresh closing edge. Only a close that triggers a burst qualifies for subsequent repeats. Changing the interval after that burst starts a full interval without firing. Equal intervals preserve the remaining time. Delayed ticks coalesce missed bursts into one and keep the next deadline aligned. Expiry and cutoff take precedence over a due burst. The warning count saturates at the unsigned 64-bit limit.
+A closed lid alone never arms the alarm. Starting closed and enabling warnings while closed stay quiet until a fresh closing edge. Only a close that triggers a burst qualifies for subsequent repeats. The daemon accounts for elapsed ticks before applying a save. Enabling repeats or changing `lid_warning_repeat` after a burst schedules the next warning at least one full interval from the save, rounded up to the next one-second tick. Equal intervals preserve the remaining time. Delayed ticks coalesce missed bursts into one and keep the next deadline aligned. Expiry and cutoff take precedence over a due burst. The warning count saturates at the unsigned 64-bit limit.
 
 ## Playback and diagnostics
 

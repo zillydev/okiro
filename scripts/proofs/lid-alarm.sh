@@ -8,14 +8,36 @@ set_lid() {
 }
 
 warnings() {
-    printf '{"lid_warning_repeat":"2s","lid_warning_sound":%s,"low_battery_percent":0}\n' "$1" >"$TMP/config.new"
-    mv "$TMP/config.new" "$OKIRO_CONFIG"
-    if [ -n "$PID" ]; then await_status ".config.lid_warning_sound == $1 and .config_error == null"; fi
+    period=${2:-2s}
+    printf '{"lid_warning_repeat":"%s","lid_warning_sound":%s,"low_battery_percent":0}\n' "$period" "$1" >"$TMP/config.new"
+    saved_ms=$(python3 - "$TMP/config.new" "$OKIRO_CONFIG" <<'PY'
+import os, sys, time
+os.replace(sys.argv[1], sys.argv[2])
+print(time.clock_gettime_ns(time.CLOCK_MONOTONIC) // 1000000)
+PY
+    )
+    if [ -n "$PID" ]; then
+        await_status ".config.lid_warning_sound == $1 and .config.lid_warning_repeat == \"$period\" and .config_error == null"
+    fi
 }
 
 count() {
     status_matches ".alarm_count == $1 and .alarm_armed == $2"
     [ "$(wc -l <"$OKIRO_SOUND_LOG")" -eq "$1" ]
+}
+
+reload_repeat() {
+    sleep 0.5
+    warnings true "${1}s"
+    await_status ".alarm_count == $2"
+    count "$2" true
+    awk -v line="$2" -v saved="$saved_ms" -v interval="$1" '
+        NR == line - 1 { previous = $2 }
+        NR == line {
+            printf "Reload to %ds took %.0f ms since save, %.0f ms since last burst\n", interval, $2 - saved, $2 - previous
+            if ($2 - saved < interval * 1000 || $2 - previous < interval * 1000 + 500) exit 1
+        }
+    ' "$OKIRO_SOUND_LOG"
 }
 
 [ "$OKIRO_NO_SOUND" = 1 ] && [ "$OKIRO_DRY_PMSET" = 1 ] || exit 1
@@ -35,7 +57,7 @@ count 0 false
 set_lid closed
 await_status '.lid_closed and .alarm_count == 1'
 count 1 true
-await_status '.alarm_count >= 2'
+await_status '.alarm_count == 2'
 count 2 true
 awk '
     NF != 2 || $1 != "alarm" || $2 !~ /^[0-9]+$/ { exit 1 }
@@ -46,37 +68,42 @@ awk '
         if (delta < 1600 || delta > 2400) exit 1
     }
 ' "$OKIRO_SOUND_LOG"
+reload_repeat 3 3
+warnings true off
+count 3 false
+reload_repeat 2 4
+
 set_lid open
 await_status '.lid_closed == false'
-count 2 false
+count 4 false
 sleep 2.6
-count 2 false
+count 4 false
 
 "$BIN" --toggle
 set_lid closed
 "$BIN" --toggle
 status_matches '.state == "active_indefinite" and .lid_closed'
 sleep 2.6
-count 2 false
+count 4 false
 
 warnings false
 set_lid open
 await_status '.lid_closed == false'
 set_lid closed
 await_status '.lid_closed'
-count 2 false
+count 4 false
 warnings true
-count 2 false
+count 4 false
 set_lid open
 await_status '.lid_closed == false'
 set_lid closed
-await_status '.alarm_count == 3'
-count 3 true
+await_status '.alarm_count == 5'
+count 5 true
 "$BIN" --toggle
 status_matches '.state == "idle" and .lid_closed'
-count 3 false
+count 5 false
 sleep 2.6
-count 3 false
+count 5 false
 stop_daemon
 
 : >"$OKIRO_SOUND_LOG"

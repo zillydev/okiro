@@ -170,8 +170,11 @@ pub fn step(move s: DomainState, action: Action) -> (DomainState, Effects) {
             if !config.lid_warning_sound {
                 cancel(mut s, mut effects)
             } else if s.alarm != .Quiet && config.lid_warning_repeat != s.config.lid_warning_repeat {
-                // Warned remembers a real closing edge, so enabling repeats can start a full interval.
-                s.alarm = schedule(config.lid_warning_repeat)
+                // The partial second containing the save must not count toward the new interval.
+                s.alarm = match schedule(config.lid_warning_repeat) {
+                    .Armed(secs) => .Armed(saturating_add(secs, 1))
+                    other => other
+                }
             }
             s.config = config
         }
