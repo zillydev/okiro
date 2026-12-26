@@ -1,10 +1,10 @@
-# okiro (起きろ)
+# okiro
 
 Okiro is a Blood 0.0.19 keep-awake daemon. The [SketchyBar contract](docs/sketchybar-contract.md) covers invocation and diagnostics. The [design](docs/specs/2026-12-26-okiro-design.md) defines the six settings, power policy, lid warnings and SketchyBar integration.
 
 ## Commands
 
-The Makefile uses `$HOME/.blood/bin/blood` and prepends its directory to `PATH`. Tests and proofs use disposable paths under `.blood`. Proofs require macOS, jq and Python 3.
+The Makefile resolves `blood` from `PATH` (prepending `$HOME/.blood/bin`) or `BLOOD=...`. Tests and proofs use disposable paths under `.blood`. Proofs require macOS, jq and Python 3.
 
 | Command | What it does |
 |---|---|

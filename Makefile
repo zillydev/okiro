@@ -1,5 +1,5 @@
 export PATH := $(HOME)/.blood/bin:$(PATH)
-BLOOD := $(HOME)/.blood/bin/blood
+BLOOD ?= $(or $(shell command -v blood 2>/dev/null),$(HOME)/.blood/bin/blood)
 export BAR_NAME := okiro-test-nonexistent
 export OKIRO_DRY_PMSET := 1
 export OKIRO_NO_SOUND := 1
