@@ -103,6 +103,10 @@ priv fn audit(n: Node, action: Action, next: DomainState, effects: Effects) -> B
         _ if !expected => SessionOverrides {}
         .ReloadConfig(_) => SessionOverrides {}
         .Start { overrides, .. } if starts => overrides
+        .SwitchIndefinite(flags) if active => SessionOverrides {
+            keep_display: n.overrides.keep_display || flags.keep_display
+            lid: if flags.lid.is_some() { flags.lid } else { n.overrides.lid }
+        }
         _ => n.overrides
     }
     if next.overrides != overrides { return .Lifecycle }
@@ -215,6 +219,7 @@ impl verify.Model<Node, Action> for Safety {
         out.push(.Tick(1))
         out.push(.Tick(3))
         let overrides = SessionOverrides { keep_display: true, lid: .Some(.Off) }
+        out.push(.SwitchIndefinite(overrides))
         out.push(.Start { duration: .Timed(1), overrides })
         out.push(.Start { duration: .Timed(2), overrides })
         out.push(.Start { duration: .Indefinite, overrides })
@@ -270,7 +275,7 @@ test "proof reachable sessions obey power, cutoff, statistics and projection inv
     let graph = spec.explore(.{ name: "sessions" })
     // For each of 96 policy/helper combinations, 42 battery/guard cases allow idle and 33 allow 12 active variants.
     assert graph.states_len() == 42048
-    assert graph.generated_edges() == 42048 * 36
+    assert graph.generated_edges() == 42048 * 37
 }
 
 priv fn reject(fault: Fault, op: str, reason: str) needs { std.test.Asserts } {

@@ -46,6 +46,27 @@ test "status reports config and session policy independently through reload and 
     }
 }
 
+test "indefinite starts merge partial overrides without restarting the active session" {
+    provide { InMemory } {
+        let c = Controller.startup()
+        let merged = SessionOverrides { keep_display: true, lid: .Some(.AcOnly) }
+        assert execute(mut c, ["start", "1m", "--keep-display"]).ok
+        c.dispatch(.Tick(7))
+        assert execute(mut c, ["start", "--lid", "ac"]).ok
+        assert c.state.session == .ActiveIndefinite { started_at: 0, elapsed_secs: 7 }
+        assert c.state.overrides == merged
+        assert execute(mut c, ["end"]).ok
+
+        assert execute(mut c, ["start", "--lid", "ac"]).ok
+        c.dispatch(.Tick(3))
+        assert execute(mut c, ["start", "indefinite", "--keep-display"]).ok
+        assert c.state.session == .ActiveIndefinite { started_at: 7, elapsed_secs: 3 }
+        assert c.state.overrides == merged && c.state.config == Config {}
+        assert c.shutdown()
+        assert c.state.stats.session_durations == [7u64, 3]
+    }
+}
+
 test "invalid requests and overflowing extensions leave the active session intact" {
     provide { InMemory } {
         let c = Controller.startup()

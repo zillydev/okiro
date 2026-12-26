@@ -17,7 +17,7 @@ The Makefile uses `$HOME/.blood/bin/blood` and prepends its directory to `PATH`.
 ## Domain contract
 
 - Keep `src/domain.blood` and `parse_config` pure. Only the test batch depends on `verify`.
-- Seed `now_secs` with the clock origin. Each tick advances the clock by the full delta. A timed session accrues only the interval through its deadline. Starts while active and extensions outside a timed session have no effect.
+- Seed `now_secs` with the clock origin. Each tick advances the clock by the full delta. A timed session accrues only the interval through its deadline. While active, the CLI rejects timed starts and routes indefinite starts through `SwitchIndefinite`, which preserves elapsed time and merges supplied flags with existing overrides. Extensions apply only to timed sessions.
 - Pass ownership of the state to `step`. Use the returned state to derive the complete power request and bar projection. The effects describe sound, persistence, startup cleanup and unrepresentable statistics. Counters saturate at the unsigned 64-bit limit.
 - Project one `okiro` item. Set only its icon, icon color, label and label visibility.
 
@@ -31,7 +31,7 @@ The Makefile uses `$HOME/.blood/bin/blood` and prepends its directory to `PATH`.
 
 ## Verification
 
-The safety model explores 42,048 reachable states with 36 actions per state. It checks the exact power policy and six bar arguments, and audits transitions against a nonempty statistics history before reducing elapsed time to zero or one second and remaining time to one or two seconds. Battery cases include no battery and 9%, 10% and 99% on both power sources with thresholds of 0%, 10% and 99%. Domain tests check all integer thresholds and battery readings. The independent countdown model checks one-second ticks for starts of one through sixty seconds. Property tests cover larger values, config round trips and sequences of sessions.
+The safety model explores 42,048 reachable states with 37 actions per state. It checks the exact power policy and six bar arguments, and audits transitions against a nonempty statistics history before reducing elapsed time to zero or one second and remaining time to one or two seconds. Battery cases include no battery and 9%, 10% and 99% on both power sources with thresholds of 0%, 10% and 99%. Domain tests check all integer thresholds and battery readings. The independent countdown model checks one-second ticks for starts of one through sixty seconds. Property tests cover larger values, config round trips and sequences of sessions.
 
 The [live config proof](scripts/proofs/config-reload.sh) exercises the release binary with missing directories, editor saves, error recovery and read-only inspection of IOKit assertions.
 
