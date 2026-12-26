@@ -45,6 +45,8 @@ uint8_t okiro_bar_send(const uint8_t *bar, size_t length, const uint8_t *bytes, 
         msg.data.type = MACH_MSG_OOL_DESCRIPTOR;
         mach_msg_return_t result = mach_msg(&msg.header, MACH_SEND_MSG | MACH_SEND_TIMEOUT,
                                             sizeof(msg), 0, MACH_PORT_NULL, 10, MACH_PORT_NULL);
+        // Only timeout returns a new OOL mapping and send right. Other errors can still point into the caller's buffer.
+        if (result == MACH_SEND_TIMED_OUT) mach_msg_destroy(&msg.header);
         mach_port_deallocate(mach_task_self(), port);
         if (result == MACH_MSG_SUCCESS) return 1;
         if (result != MACH_SEND_INVALID_DEST) break;

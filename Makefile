@@ -11,7 +11,7 @@ lint:
 	$(BLOOD) lint src/*.blood
 	@set -e; for file in scripts/*.sh scripts/proofs/*.sh; do sh -n "$$file"; done
 	@if command -v shellcheck >/dev/null; then shellcheck -s sh scripts/*.sh scripts/proofs/*.sh; fi
-	clang -Wall -Wextra -Werror -fsyntax-only native/*.c
+	clang -Wall -Wextra -Werror -fsyntax-only native/*.c tests/*.c
 	plutil -lint launchd/*.plist.in
 
 define run_tests
