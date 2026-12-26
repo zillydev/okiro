@@ -44,9 +44,25 @@ status_matches '.state == "idle"'
 OSASCRIPT=/usr/bin/false scripts/custom_duration_prompt.sh
 OSASCRIPT=/usr/bin/true scripts/custom_duration_prompt.sh
 status_matches '.state == "idle"'
-printf '%s\n' '#!/bin/sh' 'echo 1h30m' >"$TMP/prompt"
+cat >"$TMP/prompt" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$PROMPT_RESPONSE"
+EOF
 chmod +x "$TMP/prompt"
-OSASCRIPT="$TMP/prompt" OKIRO_BIN="$BIN" scripts/custom_duration_prompt.sh
+
+run_prompt() {
+    PROMPT_RESPONSE="$1" OSASCRIPT="$TMP/prompt" OKIRO_BIN="$BIN" scripts/custom_duration_prompt.sh
+}
+
+run_prompt '   '
+status_matches '.state == "idle"'
+run_prompt '1h 30m'
+status_matches '.state == "active_timed" and .remaining_secs + .elapsed_secs == 5400'
+"$BIN" end
+run_prompt '  30m  '
+status_matches '.state == "active_timed" and .remaining_secs + .elapsed_secs == 1800'
+"$BIN" end
+run_prompt '1h30m'
 status_matches '.state == "active_timed" and .remaining_secs + .elapsed_secs == 5400'
 stop_daemon INT
 echo "ipc-boundaries passed (path safety, stale recovery, bounded frames, prompt and SIGINT cleanup)"
