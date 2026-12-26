@@ -5,7 +5,6 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <string.h>
 #include <sys/event.h>
 #include <sys/socket.h>
@@ -14,7 +13,7 @@
 #include <time.h>
 #include <unistd.h>
 
-static int listener = -1, queue = -1, client = -1, guard = -1;
+static int listener = -1, queue = -1, client = -1;
 static struct sockaddr_un endpoint;
 static struct stat bound;
 
@@ -248,9 +247,18 @@ void okiro_close_server(void) {
     if (queue >= 0) close(queue);
     if (listener >= 0) close(listener);
     if (bound.st_ino) remove_socket(&bound);
-    if (guard >= 0) close(guard);
-    client = queue = listener = guard = -1;
+    client = queue = listener = -1;
     bound = (struct stat){0};
+}
+
+// Serialize stale-socket recovery through listen without creating a sidecar file.
+static int lock_parent(void) {
+    char parent[sizeof(endpoint.sun_path)];
+    strlcpy(parent, endpoint.sun_path, sizeof(parent));
+    char *slash = strrchr(parent, '/');
+    if (slash == parent) parent[1] = 0;
+    else if (slash) *slash = 0;
+    return open(slash ? parent : ".", O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_EXLOCK | O_NONBLOCK);
 }
 
 static int claim_path(void) {
@@ -266,13 +274,6 @@ static int claim_path(void) {
         if (errno != ECONNREFUSED) return -3;
     } else if (errno != ENOENT) return -3;
 
-    // Serialize the gap between probing a stale socket and publishing its replacement.
-    char lock[sizeof(endpoint.sun_path) + sizeof(".lock")];
-    snprintf(lock, sizeof(lock), "%s.lock", endpoint.sun_path);
-    guard = open(lock, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_EXLOCK | O_NONBLOCK, 0600);
-    if (guard < 0) return errno == EWOULDBLOCK ? -2 : -3;
-    struct stat file;
-    if (fstat(guard, &file) || !S_ISREG(file.st_mode) || file.st_uid != geteuid()) return -3;
     if (exists) remove_socket(&st);
     return 0;
 }
@@ -293,6 +294,8 @@ int32_t okiro_open_server(const char *path, size_t n, const char *config, size_t
     sigaddset(&mask, SIGTERM);
     sigaddset(&mask, SIGINT);
     if (sigprocmask(SIG_BLOCK, &mask, NULL) || signal(SIGPIPE, SIG_IGN) == SIG_ERR) return -4;
+    int guard = lock_parent();
+    if (guard < 0) return errno == EWOULDBLOCK ? -2 : -3;
     int result = claim_path();
     if (result) goto fail;
     result = -4;
@@ -303,6 +306,8 @@ int32_t okiro_open_server(const char *path, size_t n, const char *config, size_t
     umask(previous);
     if (status || lstat(endpoint.sun_path, &bound) || !owned_socket(&bound) ||
         chmod(endpoint.sun_path, 0600) || listen(listener, 32)) goto fail;
+    close(guard);
+    guard = -1;
     queue = kqueue();
     if (queue < 0 || fcntl(queue, F_SETFD, FD_CLOEXEC) < 0) goto fail;
     struct kevent events[4];
@@ -315,6 +320,7 @@ int32_t okiro_open_server(const char *path, size_t n, const char *config, size_t
     return 0;
 fail:
     okiro_close_server();
+    if (guard >= 0) close(guard);
     return result;
 }
 

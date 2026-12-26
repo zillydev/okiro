@@ -17,7 +17,7 @@ lint:
 define run_tests
 	@set -eu; mkdir -p .blood; tmp=$$(mktemp -d .blood/tests.XXXXXX); \
 	trap 'rm -rf "$$tmp"' EXIT; trap 'exit 1' HUP INT TERM; \
-	OKIRO_CONFIG="$$PWD/$$tmp/config.json" OKIRO_LID_FILE="$$PWD/$$tmp/lid" OKIRO_STATUS_FILE="$$PWD/$$tmp/status" OKIRO_SOCKET="$$tmp/s" $(BLOOD) test $(1)
+	OKIRO_CONFIG="$$PWD/$$tmp/config.json" OKIRO_LID_FILE="$$PWD/$$tmp/lid" OKIRO_STATUS_FILE="$$PWD/$$tmp/status" OKIRO_SOUND_LOG="$$PWD/$$tmp/sound.log" OKIRO_SOCKET="$$tmp/s" $(BLOOD) test $(1)
 endef
 
 test: lint

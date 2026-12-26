@@ -87,7 +87,7 @@ test "isolated macOS layers start and shut down idle with sound muted" {
         std.sys.Env.Test.set("OKIRO_NO_SOUND", "1")
         let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve(".blood")?, "platform")?
         defer temp.close()?
-        provide { CoreFoundation, DarwinPower, SketchyBarMach,
+        provide { CoreFoundation, DarwinPower, AlarmAudio, SketchyBarMach,
             PowerAssertions.IOKit, BatteryMonitor.IOKit, SystemSleepControl.Mac,
             ConfigStore.Disk(temp.join("config.json")?), LidSensor.IOKit, AlarmPlayer.Mac, BarSink.Mach } {
             let c = Engine.startup()
@@ -116,5 +116,66 @@ test "disk config distinguishes missing files, read failures and invalid content
         provide { ConfigStore.Disk(temp.path().clone()) } {
             assert ConfigStore.load_config().is_err()
         }
+    }
+}
+
+test "lid override reads each edit, folds ASCII case and fails open" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, CoreFoundation, DarwinPower } {
+        let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve(".blood")?, "lid")?
+        defer temp.close()?
+        let path = temp.join("lid")?
+        std.sys.Env.Test.set("OKIRO_LID_FILE", path)
+        provide { LidSensor.IOKit } {
+            assert !LidSensor.is_closed()
+            for value in ["closed", " \tCloSeD\r\n", "1", "\x0bTrUe\x0c", "TRUE"] {
+                std.sys.write_text(path, value)?
+                assert LidSensor.is_closed()
+            }
+            for value in ["open", "0", "FaLsE", "closed open", "yes", "", "1\x00", "　true", "clo sed"] {
+                std.sys.write_text(path, value)?
+                assert !LidSensor.is_closed()
+            }
+            std.sys.Env.Test.set("OKIRO_LID_FILE", temp.path())
+            assert !LidSensor.is_closed()
+        }
+    }
+}
+
+test "status records held assertions and cleanup failures until release succeeds" {
+    provide { InMemory } {
+        SimulationControl.configure(Simulation { helper: true, fail_bar: true, fail_restore: true, fail_release: true })
+        let c = Engine.startup()
+        c.dispatch(.ReloadConfig(Config { allow_display_sleep: false, lid_warning_repeat: .Off }))
+        c.toggle()
+        let active = status_json(c)
+        assert active.contains("\"assertions\":[\"PreventUserIdleDisplaySleep\",\"PreventSystemSleep\"]")
+        assert active.contains("\"lid_warning_repeat\":\"off\"") && active.contains("\"bar_ok\":false")
+        assert !c.shutdown()
+        let pending = status_json(c)
+        assert pending.contains("\"power_ok\":false") && pending.contains("\"disable_sleep_active\":true")
+        assert pending.contains("\"state\":\"idle\"") && pending.contains("PreventUserIdleDisplaySleep")
+        let ready = SimulationControl.inspect()
+        ready.fail_restore = false
+        ready.fail_release = false
+        ready.fail_bar = false
+        SimulationControl.configure(ready)
+        assert c.shutdown()
+        let clean = status_json(c)
+        assert clean.contains("\"assertions\":[]") && clean.contains("\"disable_sleep_active\":false")
+        assert clean.contains("\"power_ok\":true") && clean.contains("\"bar_ok\":true")
+    }
+}
+
+test "proof effective diagnostic settings round trip without dropping seconds" {
+    verify.property(.{ seed: 573, trials: 1000 }) { mut t =>
+        let config = Config {
+            default_duration: .Timed(t.uint_span(1u64, MAX_SECS))
+            lid_mode: .AcOnly
+            low_battery_percent: t.uint_span(0u64, 99u64).to_i32()
+            allow_display_sleep: false
+            lid_warning_sound: false
+            lid_warning_repeat: .Every(t.uint_span(1u64, MAX_SECS))
+        }
+        parse_config(std.json.encode(config_snapshot(config))) == .Ok(config)
     }
 }

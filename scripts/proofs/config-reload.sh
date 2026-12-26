@@ -20,17 +20,12 @@ await_error() {
 }
 
 start_daemon
+status_matches '.config.default_duration == "indefinite" and .config.low_battery_percent == 10 and .config_error == null'
 [ ! -e "$ROOT/$TMP/settings" ]
 mkdir -p "$parent"
 echo '{"low_battery_percent":0,"allow_display_sleep":false}' >"$OKIRO_CONFIG"
-# The first toggle can race the watcher if the battery is below the default cutoff.
-attempt=0
-until "$BIN" --toggle 2>"$TMP/toggle.log"; do
-    grep -q "blocked by low battery" "$TMP/toggle.log"
-    [ "$attempt" -lt 80 ] || exit 1
-    sleep 0.05
-    attempt=$((attempt + 1))
-done
+await_status '.config.low_battery_percent == 0 and .config.allow_display_sleep == false'
+"$BIN" --toggle
 await_assertion PreventUserIdleDisplaySleep
 atomic_save '{"allow_display_sleep":true,"low_battery_percent":0}'
 await_assertion PreventUserIdleSystemSleep
@@ -42,8 +37,10 @@ check_assertion "$PID" PreventUserIdleSystemSleep absent
 [ ! -s "$TMP/daemon.log" ]
 atomic_save '{"allowDisplaySleep":false}'
 await_error "unknown config key 'allowDisplaySleep'"
+await_status '(.config_error | contains("allowDisplaySleep")) and .config.allow_display_sleep == false and .state == "active_indefinite"'
 atomic_save '{"lid_warning_sound":'
 await_error 'invalid config JSON'
+await_status '(.config_error | contains("invalid config JSON")) and .config.allow_display_sleep == false'
 touch "$parent/sibling"
 rm "$parent/sibling"
 sleep 0.25
@@ -52,11 +49,11 @@ sleep 0.25
 "$BIN" --toggle
 rm "$OKIRO_CONFIG"
 rmdir "$parent"
-sleep 0.25
+await_status '.config_error == null and .config.low_battery_percent == 10'
 [ ! -e "$parent" ]
 mkdir "$parent"
 atomic_save '{"lid_mode":"off","low_battery_percent":0}'
-sleep 0.25
+await_status '.config.lid_mode == "off" and .config.low_battery_percent == 0'
 "$BIN" --toggle
 check_assertion "$PID" PreventUserIdleSystemSleep
 check_assertion "$PID" PreventSystemSleep absent

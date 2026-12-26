@@ -6,6 +6,7 @@ BIN=$ROOT/bin/okiro
 mkdir -p .blood
 TMP=$(mktemp -d .blood/proof.XXXXXX)
 export OKIRO_CONFIG="$ROOT/$TMP/config.json" OKIRO_LID_FILE="$ROOT/$TMP/lid" OKIRO_STATUS_FILE="$ROOT/$TMP/status" OKIRO_SOCKET="$TMP/s"
+export OKIRO_SOUND_LOG="$ROOT/$TMP/sound.log"
 export OKIRO_DRY_PMSET=1 OKIRO_NO_SOUND=1 BAR_NAME=okiro-test-nonexistent
 PID=
 SECOND=
@@ -94,4 +95,23 @@ reject_daemon() {
     if kill -0 "$SECOND" 2>/dev/null || wait "$SECOND"; then echo "unexpected daemon accepted" >&2; exit 1; fi
     SECOND=
     grep -q "$reason" "$TMP/duplicate.log"
+}
+
+status_matches() {
+    if ! jq -e "$1" "$OKIRO_STATUS_FILE" >/dev/null; then
+        echo "unexpected snapshot, expected $1" >&2
+        cat "$OKIRO_STATUS_FILE" >&2
+        exit 1
+    fi
+}
+
+await_status() {
+    attempt=0
+    while [ "$attempt" -lt 100 ]; do
+        kill -0 "$PID"
+        if jq -e "$1" "$OKIRO_STATUS_FILE" >/dev/null; then return; fi
+        sleep 0.05
+        attempt=$((attempt + 1))
+    done
+    status_matches "$1"
 }

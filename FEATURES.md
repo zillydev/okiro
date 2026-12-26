@@ -8,5 +8,5 @@ Okiro keeps a Mac awake for a timed or indefinite session. SketchyBar displays o
 | Choose display and closed-lid sleep policy | Set `allow_display_sleep` and `lid_mode` in the configuration file | [Power reconciliation](src/core_tests.blood), [IOKit assertions](scripts/proofs/live-assertions.sh) |
 | End a session below a battery threshold | Set `low_battery_percent` from 0 to 99 | [Battery boundaries](src/domain_tests.blood) |
 | Apply settings on save and preserve the last valid policy | Edit `~/.config/okiro/config.json` | [Schema](src/config_tests.blood), [file watching](scripts/proofs/config-reload.sh) |
-
-The warning state machine runs against a simulated lid and alarm player in [engine tests](src/core_tests.blood). The macOS layers provide no physical lid readings or audio playback.
+| Warn when the lid closes during a session | Set `lid_warning_sound` and `lid_warning_repeat` | [Lid and alarm](scripts/proofs/lid-alarm.sh), [audio samples and cancellation](scripts/proofs/alarm-audio.sh) |
+| Inspect session and power diagnostics | Set `OKIRO_STATUS_FILE` as described in the [SketchyBar contract](docs/sketchybar-contract.md) | [Atomic snapshots](scripts/proofs/daemon-lifecycle.sh) |

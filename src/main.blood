@@ -30,7 +30,7 @@ pub fn main() -> u8 {
         let path = std.sys.Env.var("OKIRO_SOCKET") ?? "/tmp/okiro-${LocalIpc.uid()}.sock"
         if mode != .Run { return exit_code(exchange(path, args)) }
         let .Some(config) = config_path() else { return exit_code(rejected("cannot resolve config path")) }
-        provide { CoreFoundation, DarwinPower, SketchyBarMach,
+        provide { CoreFoundation, DarwinPower, AlarmAudio, SketchyBarMach,
             PowerAssertions.IOKit, BatteryMonitor.IOKit, SystemSleepControl.Mac,
             ConfigStore.Disk(config.clone()), LidSensor.IOKit, AlarmPlayer.Mac, BarSink.Mach } {
             exit_code(run_daemon(path, config))

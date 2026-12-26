@@ -41,13 +41,16 @@ test "monotonic tick preserves fractional seconds and catches up after a delay" 
         let anchor = origin
         c.dispatch(.ReloadConfig(Config { default_duration: .Timed(5) }))
         c.toggle()
-        advance(mut c, mut anchor, origin + 999999999)
-        assert c.state.now_secs == 0
-        advance(mut c, mut anchor, origin + 2800000000)
+        set_sensor(true)
+        advance(mut c, mut anchor, origin + 999999998, false)
+        assert !c.state.lid_closed
+        advance(mut c, mut anchor, origin + 999999999, true)
+        assert c.state.now_secs == 0 && c.state.lid_closed && c.state.alarm_count == 1
+        advance(mut c, mut anchor, origin + 2800000000, true)
         assert c.state.now_secs == 2 && anchor == origin + 2000000000
-        advance(mut c, mut anchor, origin + 3100000000)
+        advance(mut c, mut anchor, origin + 3100000000, true)
         assert c.state.session is .ActiveTimed { remaining_secs: 2, .. }
-        advance(mut c, mut anchor, origin + 28800000000000)
+        advance(mut c, mut anchor, origin + 28800000000000, true)
         assert c.state.session == .Idle && c.state.now_secs == 28800
         assert SimulationControl.inspect().active.is_empty()
         assert c.shutdown()

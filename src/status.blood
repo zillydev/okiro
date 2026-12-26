@@ -1,0 +1,109 @@
+namespace okiro
+
+@derive(std.Json)
+priv struct ConfigSnapshot {
+    default_duration: str
+    allow_display_sleep: bool
+    lid_mode: str
+    low_battery_percent: i32
+    lid_warning_sound: bool
+    lid_warning_repeat: str
+}
+
+priv fn duration_text(secs: u64) -> str {
+    let text = ""
+    if secs >= 3600 { text.push("${secs / 3600}h") }
+    if secs / 60 % 60 != 0 { text.push("${secs / 60 % 60}m") }
+    if secs % 60 != 0 { text.push("${secs % 60}s") }
+    text
+}
+
+priv fn config_snapshot(config: Config) -> ConfigSnapshot {
+    ConfigSnapshot {
+        default_duration: match config.default_duration {
+            .Indefinite => "indefinite"
+            .Timed(secs) => duration_text(secs)
+        }
+        allow_display_sleep: config.allow_display_sleep
+        lid_mode: match config.lid_mode {
+            .Off => "off"
+            .AcOnly => "ac"
+            .Battery => "battery"
+        }
+        low_battery_percent: config.low_battery_percent
+        lid_warning_sound: config.lid_warning_sound
+        lid_warning_repeat: match config.lid_warning_repeat {
+            .Off => "off"
+            .Every(secs) => duration_text(secs)
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct Status {
+    state: str
+    remaining_secs: Option<u64>
+    lid_closed: bool
+    alarm_count: u64
+    alarm_armed: bool
+    config: ConfigSnapshot
+    config_error: Option<str>
+    battery: BatterySnapshot
+    helper_available: bool
+    assertions: Vec<str>
+    disable_sleep_active: bool
+    power_ok: bool
+    bar_ok: bool
+}
+
+fn status_json(c: Engine) -> str {
+    let s = c.state
+    let assertions = Vec.new<str>()
+    if c.idle_system_id.is_some() { assertions.push("PreventUserIdleSystemSleep") }
+    if c.idle_display_id.is_some() { assertions.push("PreventUserIdleDisplaySleep") }
+    if c.system_sleep_id.is_some() { assertions.push("PreventSystemSleep") }
+    std.json.encode(Status {
+        state: match s.session {
+            .Idle => "idle"
+            .ActiveIndefinite { .. } => "active_indefinite"
+            .ActiveTimed { .. } => "active_timed"
+        }
+        remaining_secs: match s.session {
+            .ActiveTimed { remaining_secs, .. } => .Some(remaining_secs)
+            _ => .None
+        }
+        lid_closed: s.lid_closed
+        alarm_count: s.alarm_count
+        alarm_armed: s.alarm is .Armed(_)
+        config: config_snapshot(s.config)
+        config_error: c.config_error.clone()
+        battery: s.battery
+        helper_available: s.helper_available
+        assertions
+        disable_sleep_active: c.disable_sleep_active
+        power_ok: c.power_ok
+        bar_ok: c.bar_ok
+    })
+}
+
+struct Diagnostics {
+    path: str
+    published: str = ""
+    failed: bool = false
+}
+
+fn Diagnostics.publish(mut d: Diagnostics, c: Engine) needs { std.sys.Fs, std.sys.Stdio } {
+    if d.path.is_empty() { return }
+    let json = status_json(c)
+    if !d.failed && json == d.published { return }
+    try {
+        std.sys.Fs.write_durable(d.path, json, .Stable)?
+        d.published = json
+        d.failed = false
+    } catch {
+        std.sys.IoError { .. } => {
+            if !d.failed { std.sys.Stdio.eprintln("okiro: cannot publish status at ${d.path}") }
+            d.failed = true
+        }
+    }
+}

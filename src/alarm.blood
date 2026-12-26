@@ -5,7 +5,12 @@ pub service AlarmPlayer {
     fn cancel();
 }
 
-pub layer AlarmPlayer.Mac: AlarmPlayer {
-    fn trigger() {}
-    fn cancel() {}
+pub extern service AlarmAudio {
+    fn trigger() = "okiro_alarm_trigger";
+    fn cancel() = "okiro_alarm_cancel";
+}
+
+pub layer AlarmPlayer.Mac: AlarmPlayer needs { AlarmAudio } {
+    fn trigger() { AlarmAudio.trigger() }
+    fn cancel() { AlarmAudio.cancel() }
 }

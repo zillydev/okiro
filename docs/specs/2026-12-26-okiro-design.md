@@ -44,7 +44,7 @@ Allowing display sleep selects `PreventUserIdleSystemSleep`. Keeping the display
 
 ## Lid warnings
 
-The macOS sensor reports open and the player is silent. The in-memory services exercise the full scheduling contract. The engine samples the lid before starting a session and on each tick. Opening cancels a burst before a repeat can fire. The engine charges elapsed time before handling a fresh close.
+The engine samples the lid at startup, before starting a session and on each tick. The IOKit layer matches `IOPMrootDomain`, checks the Core Foundation type of `AppleClamshellState` and treats absent or invalid readings as open. `IOServiceGetMatchingService` consumes the matching dictionary. The sensor releases its service, key and property references after each sample. A nonempty `OKIRO_LID_FILE` selects file readings. Opening cancels a burst before a repeat can fire. The engine charges elapsed time before handling a fresh close.
 
 ```mermaid
 stateDiagram-v2
@@ -59,6 +59,12 @@ stateDiagram-v2
 ```
 
 A closed lid alone never arms the alarm. Starting closed and enabling warnings while closed stay quiet until a fresh closing edge. Only a close that triggers a burst qualifies for subsequent repeats. Changing the interval after that burst starts a full interval without firing. Equal intervals preserve the remaining time. Delayed ticks coalesce missed bursts into one and keep the next deadline aligned. Expiry and cutoff take precedence over a due burst. The warning count saturates at the unsigned 64-bit limit.
+
+## Playback and diagnostics
+
+The audio worker generates one 48 kHz mono signed 16-bit PCM buffer. Each of three 130 ms pulses combines 2000 Hz and 2637 Hz at up to 92% of full scale, with 5 ms fades and 70 ms gaps. AudioQueue uses the default output. The worker owns allocation, playback, draining and disposal. Overlapping triggers coalesce. Cancellation signals the worker and waits for cleanup. The output callback holds no references to the worker state.
+
+`OKIRO_NO_SOUND=1` skips queue creation. A nonempty `OKIRO_SOUND_LOG` records every trigger before the mute check. The [integration contract](../sketchybar-contract.md) defines the environment and JSON snapshot schema. A nonempty `OKIRO_STATUS_FILE` enables publication after startup, event processing and shutdown. The daemon compares serialized snapshots, publishes changes with same-directory atomic replacement and retries failed writes. A brief lock on the socket parent serializes stale-socket recovery through listen. The runtime directory needs only the socket.
 
 ## Verification
 

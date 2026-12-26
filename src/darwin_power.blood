@@ -19,6 +19,9 @@ pub extern service CoreFoundation {
     fn string(alloc: u64, text: std.ffi.CStr, encoding: u32) -> CfRef = "CFStringCreateWithCString";
     fn equal(a: CfRef, b: CfRef) -> u8 = "CFEqual";
     fn release(value: CfRef) = "CFRelease";
+    fn type_id(value: CfRef) -> u64 = "CFGetTypeID";
+    fn boolean_type() -> u64 = "CFBooleanGetTypeID";
+    fn boolean(value: CfRef) -> u8 = "CFBooleanGetValue";
     fn count(array: CfRef) -> i64 = "CFArrayGetCount";
     fn at(array: CfRef, index: i64) -> CfRef = "CFArrayGetValueAtIndex";
     fn get(dict: CfRef, key: CfRef) -> CfRef = "CFDictionaryGetValue";
@@ -28,6 +31,10 @@ pub extern service CoreFoundation {
 pub extern service DarwinPower {
     fn create(kind: CfRef, level: u32, reason: CfRef, mut id: u32) -> i32 = "IOPMAssertionCreateWithName";
     fn release(id: u32) -> i32 = "IOPMAssertionRelease";
+    fn matching(name: std.ffi.CStr) -> CfRef = "IOServiceMatching";
+    fn service_for(port: u32, matching: CfRef) -> u32 = "IOServiceGetMatchingService";
+    fn release_object(handle: u32) -> i32 = "IOObjectRelease";
+    fn property_for(handle: u32, key: CfRef, allocator: u64, options: u32) -> CfRef = "IORegistryEntryCreateCFProperty";
     fn info() -> CfRef = "IOPSCopyPowerSourcesInfo";
     fn sources(info: CfRef) -> CfRef = "IOPSCopyPowerSourcesList";
     fn description(info: CfRef, source: CfRef) -> CfRef = "IOPSGetPowerSourceDescription";
@@ -109,6 +116,47 @@ pub service LidSensor {
     fn is_closed() -> bool;
 }
 
-pub layer LidSensor.IOKit: LidSensor {
-    fn is_closed() -> bool { false }
+priv fn hardware_lid_closed() -> bool needs { CoreFoundation, DarwinPower } {
+    let matching = DarwinPower.matching(c"IOPMrootDomain")
+    if matching.raw == 0 { return false }
+    // IOServiceGetMatchingService consumes the dictionary even when there is no match.
+    let root = DarwinPower.service_for(0, matching)
+    if root == 0 { return false }
+    defer { let _ = DarwinPower.release_object(root) }
+    let key = cf_string(c"AppleClamshellState")
+    if key.raw == 0 { return false }
+    defer CoreFoundation.release(key)
+    let value = DarwinPower.property_for(root, key, 0, 0)
+    if value.raw == 0 { return false }
+    defer CoreFoundation.release(value)
+    CoreFoundation.type_id(value) == CoreFoundation.boolean_type() && CoreFoundation.boolean(value) != 0
+}
+
+priv fn ascii_space(ch: u8) -> bool { ch == 32 || (ch >= 9 && ch <= 13) }
+
+priv fn lid_file_closed(text: str) -> bool {
+    let first = 0u64
+    let last = text.len()
+    while first < last && ascii_space(text.byte(first)) { first = first + 1 }
+    while last > first && ascii_space(text.byte(last - 1)) { last = last - 1 }
+    let token = match last - first {
+        1 => return text.byte(first) == '1'
+        4 => "true"
+        6 => "closed"
+        _ => return false
+    }
+    for i in 0u64..token.len() {
+        let ch = text.byte(first + i)
+        if ch != token.byte(i) && ch != token.byte(i) - 32 { return false }
+    }
+    true
+}
+
+pub layer LidSensor.IOKit: LidSensor needs { CoreFoundation, DarwinPower, std.sys.Env, std.sys.Fs } {
+    fn is_closed() -> bool {
+        if std.sys.Env.var("OKIRO_LID_FILE") is .Some(path) && !path.is_empty() {
+            return lid_file_closed(std.sys.Fs.read_text(path) ?? "")
+        }
+        hardware_lid_closed()
+    }
 }

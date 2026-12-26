@@ -8,13 +8,16 @@ Package {
             "IOPMAssertionCreateWithName", "IOPMAssertionRelease",
             "IOPSCopyPowerSourcesInfo", "IOPSCopyPowerSourcesList", "IOPSGetPowerSourceDescription",
             "CFStringCreateWithCString", "CFEqual", "CFRelease",
+            "CFGetTypeID", "CFBooleanGetTypeID", "CFBooleanGetValue",
+            "IOServiceMatching", "IOServiceGetMatchingService", "IOObjectRelease", "IORegistryEntryCreateCFProperty",
             "CFArrayGetCount", "CFArrayGetValueAtIndex", "CFDictionaryGetValue", "CFNumberGetValue",
+            "okiro_alarm_trigger", "okiro_alarm_cancel",
             "okiro_bar_send", "geteuid", "okiro_exchange", "okiro_now_ns",
             "okiro_open_server", "okiro_next_event", "okiro_reply", "okiro_arm_tick", "okiro_close_server",
         ]
         macos: Link {
-            c_sources: ["native/sketchybar_mach.c", "native/ipc.c"]
-            frameworks: ["IOKit", "CoreFoundation"]
+            c_sources: ["native/sketchybar_mach.c", "native/ipc.c", "native/alarm_audio.c"]
+            frameworks: ["IOKit", "CoreFoundation", "AudioToolbox"]
         }
     }
 }

@@ -22,17 +22,17 @@ priv fn report_config_error(c: Engine) needs { std.sys.Stdio } {
     if c.config_error is .Some(error) { std.sys.Stdio.eprintln("okiro: $error") }
 }
 
-priv fn advance(mut c: Engine, mut anchor: u64, now: u64)
+priv fn advance(mut c: Engine, mut anchor: u64, now: u64, timer_event: bool)
     needs { PowerAssertions, SystemSleepControl, LidSensor, AlarmPlayer, BarSink } {
-    if now <= anchor { return }
-    let elapsed = (now - anchor) / 1000000000
-    if elapsed == 0 { return }
+    let elapsed = if now > anchor { (now - anchor) / 1000000000 } else { 0u64 }
+    // A timer event still samples the lid if a request already consumed this second.
+    if elapsed == 0 && !timer_event { return }
     anchor = anchor + elapsed * 1000000000
     c.tick(elapsed)
 }
 
 fn run_daemon(socket: str, config: str) -> Reply
-    needs { LocalIpc, std.sys.Stdio, ConfigStore, PowerAssertions, BatteryMonitor, SystemSleepControl, LidSensor, AlarmPlayer, BarSink } {
+    needs { LocalIpc, std.sys.Stdio, std.sys.Env, std.sys.Fs, ConfigStore, PowerAssertions, BatteryMonitor, SystemSleepControl, LidSensor, AlarmPlayer, BarSink } {
     let opened = LocalIpc.open_server(socket, config)
     if opened != 0 {
         return match opened {
@@ -44,7 +44,9 @@ fn run_daemon(socket: str, config: str) -> Reply
         }
     }
     defer LocalIpc.close_server()
+    let diagnostics = Diagnostics { path: std.sys.Env.var("OKIRO_STATUS_FILE") ?? "" }
     let c = Engine.startup()
+    diagnostics.publish(c)
     report_config_error(c)
     let anchor = LocalIpc.now_ns()
     c.state.now_secs = anchor / 1000000000
@@ -63,10 +65,11 @@ fn run_daemon(socket: str, config: str) -> Reply
             c.reload_config()
             report_config_error(c)
         }
-        advance(mut c, mut anchor, LocalIpc.now_ns())
+        advance(mut c, mut anchor, LocalIpc.now_ns(), event == 0)
+        let response = Reply {}
         if event > 0 {
             let was_idle = !c.state.session.active()
-            let response = request(mut c, buf.view_of()[0..event.to_u64()])
+            response = request(mut c, buf.view_of()[0..event.to_u64()])
             if was_idle && c.state.session.active() {
                 anchor = LocalIpc.now_ns()
                 if LocalIpc.arm_tick() != 0 {
@@ -74,10 +77,13 @@ fn run_daemon(socket: str, config: str) -> Reply
                     break
                 }
             }
-            send_reply(response)
         }
+        diagnostics.publish(c)
+        if event > 0 { send_reply(response) }
     }
-    if !c.shutdown() { return rejected("could not restore sleep or release assertions") }
+    let restored = c.shutdown()
+    diagnostics.publish(c)
+    if !restored { return rejected("could not restore sleep or release assertions") }
     if !clean_exit { return rejected("kqueue event loop failed") }
     Reply {}
 }
