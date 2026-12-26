@@ -4,6 +4,7 @@ const REQUEST_LIMIT: u64 = 4096
 const REPLY_LIMIT: u64 = 1048576
 
 pub extern service LocalIpc {
+    fn now_ns() -> u64 = "okiro_now_ns";
     fn uid() -> u32 = "geteuid";
     fn exchange(path: [u8], request: [u8], mut response: [u8]) -> i32 = "okiro_exchange";
     fn open_server(path: [u8]) -> i32 = "okiro_open_server";

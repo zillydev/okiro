@@ -11,7 +11,7 @@ Package {
             "CFArrayGetCount", "CFArrayGetValueAtIndex", "CFDictionaryGetValue", "CFNumberGetValue",
             "CFURLCreateFromFileSystemRepresentation",
             "AudioServicesCreateSystemSoundID", "AudioServicesPlaySystemSound", "AudioServicesDisposeSystemSoundID",
-            "okiro_bar_send", "geteuid", "okiro_exchange",
+            "okiro_bar_send", "geteuid", "okiro_exchange", "okiro_now_ns",
             "okiro_open_server", "okiro_next_event", "okiro_reply", "okiro_arm_tick", "okiro_close_server",
         ]
         macos: Link {

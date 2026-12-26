@@ -41,8 +41,12 @@ static int same_user(int fd) {
     return getpeereid(fd, &uid, &gid) == 0 && uid == geteuid();
 }
 
+uint64_t okiro_now_ns(void) {
+    return clock_gettime_nsec_np(CLOCK_MONOTONIC);
+}
+
 static int64_t now_ms(void) {
-    return (int64_t)(clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000);
+    return (int64_t)(okiro_now_ns() / 1000000);
 }
 
 static int ready(int fd, short events, int64_t deadline) {
@@ -163,7 +167,7 @@ static int claim_path(void) {
 
 int32_t okiro_arm_tick(void) {
     struct kevent timer;
-    EV_SET(&timer, 1, EVFILT_TIMER, EV_ADD | EV_ENABLE, NOTE_SECONDS, 1, NULL);
+    EV_SET(&timer, 1, EVFILT_TIMER, EV_ADD | EV_ENABLE, NOTE_SECONDS | NOTE_MACH_CONTINUOUS_TIME, 1, NULL);
     return kevent(queue, &timer, 1, NULL, 0, NULL);
 }
 
@@ -190,7 +194,7 @@ int32_t okiro_open_server(const char *path, size_t n) {
     EV_SET(&events[0], SIGTERM, EVFILT_SIGNAL, EV_ADD, 0, 0, NULL);
     EV_SET(&events[1], SIGINT, EVFILT_SIGNAL, EV_ADD, 0, 0, NULL);
     EV_SET(&events[2], listener, EVFILT_READ, EV_ADD, 0, 0, NULL);
-    EV_SET(&events[3], 2, EVFILT_TIMER, EV_ADD, NOTE_SECONDS, 30, NULL);
+    EV_SET(&events[3], 2, EVFILT_TIMER, EV_ADD, NOTE_SECONDS | NOTE_MACH_CONTINUOUS_TIME, 30, NULL);
     if (kevent(queue, events, 4, NULL, 0, NULL) || okiro_arm_tick()) goto fail;
     return 0;
 fail:

@@ -95,3 +95,23 @@ test "bar updates preserve SketchyBar popup visibility and replay all rows" {
         assert SimulationControl.inspect().batch.contains("popup.drawing=off")
     }
 }
+
+test "an overnight clock jump expires a timed session at its deadline exactly once" {
+    provide { InMemory, LocalIpc } {
+        let c = Controller.startup()
+        let origin = LocalIpc.now_ns()
+        let anchor = origin
+        assert execute(mut c, ["start", "1h"]).ok
+        advance(mut c, mut anchor, origin + 600000000000)
+        assert c.state.session.elapsed() == 600
+        let wake = origin + 28800000000000
+        advance(mut c, mut anchor, wake)
+        assert c.state.session == .Idle && c.state.now_secs == 28800
+        assert SimulationControl.inspect().active.is_empty()
+        advance(mut c, mut anchor, wake + 1000000000)
+        assert c.shutdown()
+        assert SimulationControl.inspect().saved.stats == Stats {
+            session_count: 1, total_run_time_secs: 3600, session_durations: [3600]
+        }
+    }
+}
