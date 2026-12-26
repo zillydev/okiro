@@ -1,0 +1,372 @@
+namespace okiro
+
+@derive(Copy, Eq, Hash)
+pub enum SessionState {
+    Idle
+    ActiveIndefinite { started_at: u64, elapsed_secs: u64 }
+    ActiveTimed { started_at: u64, elapsed_secs: u64, remaining_secs: u64 }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum LidMode { Off, AcOnly, Battery }
+
+@derive(Copy, Eq, Hash)
+pub struct Prefs {
+    pub allow_display_sleep: bool = true
+    pub lid_mode: LidMode = .Off
+    pub end_on_low_battery: bool = true
+    pub low_battery_threshold: i32 = 10
+    pub ignore_battery_on_ac: bool = true
+    pub sounds_enabled: bool = true
+    pub show_bar_timer: bool = false
+}
+
+@derive(Eq)
+pub struct Stats {
+    pub session_count: u64 = 0
+    pub total_run_time_secs: u64 = 0
+    pub session_durations: Vec<u64> = []
+}
+
+@derive(Copy, Eq, Hash)
+pub struct BatterySnapshot {
+    pub has_battery: bool = false
+    pub percent: i32 = 0
+    pub on_ac: bool = false
+}
+
+@derive(Eq)
+pub struct DomainState {
+    pub session: SessionState = .Idle
+    pub prefs: Prefs = Prefs {}
+    pub stats: Stats = Stats {}
+    pub battery: BatterySnapshot = BatterySnapshot {}
+    pub helper_available: bool = false
+    pub now_secs: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum Action {
+    StartIndefinite
+    StartTimed { secs: u64 }
+    QuickToggle
+    End
+    Extend { delta_secs: u64 }
+    SwitchIndefinite
+    Tick { dt_secs: u64 }
+    ToggleDisplaySleep
+    SetAllowDisplaySleep { allow: bool }
+    CycleLidMode
+    SetLidMode { mode: LidMode }
+    SetLowBatteryEnabled { enabled: bool }
+    SetLowBatteryThreshold { percent: i32 }
+    CycleLowBatteryThreshold
+    SetIgnoreBatteryOnAc { ignore: bool }
+    SetSoundsEnabled { enabled: bool }
+    SetShowBarTimer { show: bool }
+    BatteryUpdate { snapshot: BatterySnapshot }
+    SetHelperAvailable { available: bool }
+    ResetStats
+    Shutdown
+    StartupRecover { orphaned_disable_sleep: bool }
+}
+
+@derive(Copy, Eq)
+pub enum SoundCue { None, Start, End, Extend }
+
+@derive(Copy, Eq)
+pub struct Effects {
+    pub sound: SoundCue = .None
+    pub persist_needed: bool = false
+    pub clear_disable_sleep_orphan: bool = false
+    pub stats_overflow: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct PowerPolicy {
+    pub prevent_idle_system: bool
+    pub prevent_idle_display: bool
+    pub prevent_system_sleep: bool
+    pub want_disable_sleep: bool
+}
+
+pub fn SessionState.active(s: SessionState) -> bool { s != .Idle }
+
+pub fn SessionState.elapsed(s: SessionState) -> u64 {
+    match s {
+        .Idle => 0u64
+        .ActiveIndefinite { elapsed_secs, .. } => elapsed_secs
+        .ActiveTimed { elapsed_secs, .. } => elapsed_secs
+    }
+}
+
+pub fn derive_power_policy(state: DomainState) -> PowerPolicy {
+    let active = state.session.active()
+    PowerPolicy {
+        prevent_idle_system: active
+        prevent_idle_display: active && !state.prefs.allow_display_sleep
+        prevent_system_sleep: active && state.prefs.lid_mode != .Off
+        want_disable_sleep: active && state.prefs.lid_mode == .Battery && state.helper_available
+    }
+}
+
+priv fn cutoff(s: DomainState) -> bool {
+    s.prefs.end_on_low_battery && s.battery.has_battery &&
+        (!s.battery.on_ac || !s.prefs.ignore_battery_on_ac) &&
+        s.battery.percent < s.prefs.low_battery_threshold
+}
+
+const MAX_SECS: u64 = 18446744073709551615u64
+
+priv fn saturating_add(a: u64, b: u64) -> u64 {
+    a + std.num.min(b, MAX_SECS - a)
+}
+
+priv fn finish(mut s: DomainState, mut effects: Effects, sound: SoundCue) {
+    if !s.session.active() { return }
+    let elapsed = s.session.elapsed()
+    s.session = .Idle
+    effects.persist_needed = true
+    effects.sound = sound
+    if elapsed == 0 { return }
+
+    // Exhausted counters must never wrap or prevent releasing power assertions.
+    effects.stats_overflow = s.stats.session_count == MAX_SECS ||
+        elapsed > MAX_SECS - s.stats.total_run_time_secs
+    s.stats.session_count = saturating_add(s.stats.session_count, 1)
+    s.stats.total_run_time_secs = saturating_add(s.stats.total_run_time_secs, elapsed)
+    s.stats.session_durations.push(elapsed)
+}
+
+priv fn tick(mut s: DomainState, dt: u64, mut effects: Effects) {
+    s.now_secs = saturating_add(s.now_secs, dt)
+    match s.session {
+        .Idle => {}
+        .ActiveIndefinite { started_at, elapsed_secs } => {
+            s.session = .ActiveIndefinite { started_at, elapsed_secs: saturating_add(elapsed_secs, dt) }
+        }
+        .ActiveTimed { started_at, elapsed_secs, remaining_secs } => {
+            let used = std.num.min(dt, remaining_secs)
+            s.session = .ActiveTimed {
+                started_at
+                elapsed_secs: saturating_add(elapsed_secs, used)
+                remaining_secs: remaining_secs - used
+            }
+            if used == remaining_secs { finish(mut s, mut effects, .End) }
+        }
+    }
+}
+
+pub fn step(move s: DomainState, action: Action) -> (DomainState, Effects) {
+    let prefs = s.prefs
+    let effects = Effects {}
+    match action {
+        .StartIndefinite | .QuickToggle if !s.session.active() => {
+            s.session = .ActiveIndefinite { started_at: s.now_secs, elapsed_secs: 0 }
+            effects.sound = .Start
+        }
+        .StartIndefinite => {}
+        .StartTimed(secs) => {
+            if secs > 0 && !s.session.active() {
+                s.session = .ActiveTimed { started_at: s.now_secs, elapsed_secs: 0, remaining_secs: secs }
+                effects.sound = .Start
+            }
+        }
+        .End | .QuickToggle => finish(mut s, mut effects, .End)
+        .Extend(delta) => {
+            if s.session is .ActiveTimed { started_at, elapsed_secs, remaining_secs } {
+                if delta > 0 && delta <= MAX_SECS - saturating_add(remaining_secs, elapsed_secs) {
+                    s.session = .ActiveTimed { started_at, elapsed_secs, remaining_secs: remaining_secs + delta }
+                    effects.sound = .Extend
+                }
+            }
+        }
+        .SwitchIndefinite => {
+            if s.session is .ActiveTimed { started_at, elapsed_secs, .. } {
+                s.session = .ActiveIndefinite { started_at, elapsed_secs }
+            }
+        }
+        .Tick(dt) => tick(mut s, dt, mut effects)
+        .ToggleDisplaySleep => s.prefs.allow_display_sleep = !prefs.allow_display_sleep
+        .SetAllowDisplaySleep(allow) => s.prefs.allow_display_sleep = allow
+        .CycleLidMode => {
+            s.prefs.lid_mode = match prefs.lid_mode {
+                .Off => LidMode.AcOnly
+                .AcOnly => LidMode.Battery
+                .Battery => LidMode.Off
+            }
+        }
+        .SetLidMode(mode) => s.prefs.lid_mode = mode
+        .SetLowBatteryEnabled(enabled) => s.prefs.end_on_low_battery = enabled
+        .SetLowBatteryThreshold(pct) => {
+            if pct >= 5 && pct <= 25 && pct % 5 == 0 { s.prefs.low_battery_threshold = pct }
+        }
+        .CycleLowBatteryThreshold => {
+            let pct = prefs.low_battery_threshold
+            s.prefs.low_battery_threshold = if pct == 25 { 5 } else { pct + 5 }
+        }
+        .SetIgnoreBatteryOnAc(ignore) => s.prefs.ignore_battery_on_ac = ignore
+        .SetSoundsEnabled(enabled) => s.prefs.sounds_enabled = enabled
+        .SetShowBarTimer(show) => s.prefs.show_bar_timer = show
+        .BatteryUpdate(snapshot) => s.battery = snapshot
+        .SetHelperAvailable(available) => s.helper_available = available
+        .ResetStats => {
+            s.stats = Stats {}
+            effects.persist_needed = true
+        }
+        .Shutdown => {
+            finish(mut s, mut effects, .None)
+            effects.persist_needed = true
+        }
+        .StartupRecover(orphan) => {
+            finish(mut s, mut effects, .None)
+            effects.clear_disable_sleep_orphan = orphan
+        }
+    }
+    if s.session.active() && cutoff(s) { finish(mut s, mut effects, .None) }
+    if !s.prefs.sounds_enabled { effects.sound = .None }
+    if s.prefs != prefs { effects.persist_needed = true }
+    (s, effects)
+}
+
+@derive(Copy, Eq)
+pub enum Duration { Indefinite, Timed { secs: u64 } }
+
+pub fn parse_duration(input: str) -> Option<Duration> {
+    if input == "inf" || input == "indefinite" { return .Some(.Indefinite) }
+
+    let total = 0u64
+    let value = 0u64
+    let digits = false
+    let previous = 3601u64
+    for i in 0u64..input.len() {
+        let ch = input.byte(i)
+        if ch >= '0' && ch <= '9' {
+            let digit = (ch - '0').to_u64()
+            if value > (MAX_SECS - digit) / 10 { return .None }
+            value = value * 10 + digit
+            digits = true
+        } else {
+            let scale = match ch {
+                'h' => 3600u64
+                'm' => 60u64
+                's' => 1u64
+                _ => return .None
+            }
+            if !digits || scale >= previous || value > (MAX_SECS - total) / scale { return .None }
+            total = total + value * scale
+            previous = scale
+            digits = false
+            value = 0
+        }
+    }
+    if digits || total == 0 { return .None }
+    .Some(.Timed(total))
+}
+
+pub fn format_duration(secs: u64) -> str {
+    let hours = secs / 3600
+    let minutes = secs / 60 % 60
+    if hours == 0 && minutes == 0 { return "${secs}s" }
+    if hours == 0 { return "${minutes}m" }
+    if minutes == 0 { return "${hours}h" }
+    "${hours}h ${minutes}m"
+}
+
+pub fn format_stats(stats: Stats) -> str {
+    let secs = stats.total_run_time_secs
+    let tenths = secs / 360 + (secs % 360 + 180) / 360
+    let unit = if stats.session_count == 1 { "session" } else { "sessions" }
+    "${stats.session_count} $unit · ${tenths / 10}.${tenths % 10}h total"
+}
+
+pub const SUBTEXT: u32 = 0xffa6adc8u32
+pub const TEXT: u32 = 0xffcdd6f4u32
+pub const PEACH: u32 = 0xfffab387u32
+pub const YELLOW: u32 = 0xfff9e2afu32
+pub const GREEN: u32 = 0xffa6e3a1u32
+pub const BLUE: u32 = 0xff89b4fau32
+pub const RED: u32 = 0xfff38ba8u32
+
+@derive(Eq)
+pub struct PopupRow {
+    pub name: str
+    pub label: str
+    pub color: u32 = TEXT
+    pub visible: bool = true
+}
+
+@derive(Eq)
+pub struct BarViewModel {
+    pub name: str = "okiro"
+    pub icon: str
+    pub icon_color: u32
+    pub label: str
+    pub popup: str = "popup.okiro"
+    pub popup_open: bool
+    pub rows: Vec<PopupRow>
+}
+
+priv fn status_meta(s: DomainState, display: str, lid: str) -> str {
+    let fallback = s.prefs.lid_mode == .Battery && !s.helper_available
+    let effective = if fallback { "AC only (set up battery helper)" } else { lid.clone() }
+    let source = if s.battery.on_ac { "AC" } else { "Battery" }
+    let battery = if s.battery.has_battery { "$source ${s.battery.percent}%" } else { "No battery" }
+    "Display sleep $display · Lid $effective · $battery"
+}
+
+priv fn on_off(enabled: bool) -> str { if enabled { "On" } else { "Off" } }
+
+pub fn project_bar(s: DomainState, popup_open: bool) -> BarViewModel {
+    let active = s.session.active()
+    let timed = s.session is .ActiveTimed { .. }
+    let color = if timed { YELLOW } else if active { PEACH } else { SUBTEXT }
+    let timer = match s.session {
+        .Idle => ""
+        .ActiveIndefinite { elapsed_secs, .. } => format_duration(elapsed_secs)
+        .ActiveTimed { remaining_secs, .. } => format_duration(remaining_secs)
+    }
+    let header = if timed { "Awake · $timer left" } else if active { "Awake · Indefinitely · $timer" } else { "Inactive" }
+    let display = if s.prefs.allow_display_sleep { "Allowed" } else { "Prevented" }
+    let lid = match s.prefs.lid_mode {
+        .Off => "Off"
+        .AcOnly => "AC only"
+        .Battery => "On battery"
+    }
+    let threshold = s.prefs.low_battery_threshold
+    let bar_timer = if s.prefs.show_bar_timer { "Shown" } else { "Hidden" }
+    // Explicit hidden rows let a sync clear stale actions without knowing the last projection.
+    let rows: Vec<PopupRow> = [
+        .{ name: "okiro.header", label: header, color },
+        .{ name: "okiro.status_meta", label: status_meta(s, display, lid), color: SUBTEXT },
+        .{ name: "okiro.act.indefinite", label: "Indefinitely", color: GREEN, visible: !active },
+        .{ name: "okiro.act.15m", label: "15 min", visible: !active },
+        .{ name: "okiro.act.30m", label: "30 min", visible: !active },
+        .{ name: "okiro.act.1h", label: "1 hour", visible: !active },
+        .{ name: "okiro.act.2h", label: "2 hours", visible: !active },
+        .{ name: "okiro.act.3h", label: "3 hours", visible: !active },
+        .{ name: "okiro.act.5h", label: "5 hours", visible: !active },
+        .{ name: "okiro.act.custom", label: "Custom…", color: BLUE, visible: !active },
+        .{ name: "okiro.act.end", label: "End Session", color: RED, visible: active },
+        .{ name: "okiro.act.ext30m", label: "+30 min", visible: timed },
+        .{ name: "okiro.act.ext1h", label: "+1 hour", visible: timed },
+        .{ name: "okiro.act.ext2h", label: "+2 hours", visible: timed },
+        .{ name: "okiro.act.to_indef", label: "Switch to Indefinite", visible: timed },
+        .{ name: "okiro.act.display", label: "Display Sleep · $display", visible: active },
+        .{ name: "okiro.sep.settings", label: "Quick Settings", color: BLUE },
+        .{ name: "okiro.opt.display", label: "Display sleep · $display" },
+        .{ name: "okiro.opt.lid", label: "Closed-display · $lid" },
+        .{ name: "okiro.opt.lowbat", label: "Low battery (<$threshold%) · ${on_off(s.prefs.end_on_low_battery)}" },
+        .{ name: "okiro.opt.lowbat_pct", label: "Threshold · $threshold%" },
+        .{ name: "okiro.opt.sounds", label: "Sounds · ${on_off(s.prefs.sounds_enabled)}" },
+        .{ name: "okiro.opt.bartimer", label: "Bar timer · $bar_timer" },
+        .{ name: "okiro.footer", label: format_stats(s.stats), color: SUBTEXT },
+    ]
+    BarViewModel {
+        icon: if active { "󰅶" } else { "󰒲" }
+        icon_color: color
+        label: if s.prefs.show_bar_timer { timer } else { "" }
+        popup_open
+        rows
+    }
+}

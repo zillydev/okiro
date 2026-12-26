@@ -1,0 +1,91 @@
+namespace okiro
+
+@derive(Copy)
+priv struct Countdown { stalled: bool = false }
+
+impl verify.Model<u64, Action> for Countdown {
+    fn init(_m: Self, mut out: Vec<u64>) { out.push(0) }
+
+    fn actions(_m: Self, left: u64, mut out: Vec<Action>) {
+        if left == 0 {
+            for seconds in 1u64..=60u64 { out.push(.StartTimed(seconds)) }
+        } else {
+            out.push(.Tick(1))
+        }
+    }
+
+    fn step(m: Self, left: u64, action: Action) -> Option<u64> {
+        match action {
+            .StartTimed(n) if left == 0 && n > 0 && n <= 60 => .Some(n)
+            .Tick(1) if left > 0 => .Some(if m.stalled { left } else { left - 1 })
+            _ => .None
+        }
+    }
+}
+
+impl verify.Named<Action> for Countdown {
+    fn action_name(_m: Self, action: Action) -> str {
+        match action {
+            .StartTimed(n) => "start ${n}s"
+            _ => "tick"
+        }
+    }
+}
+
+impl verify.Temporal<u64, Action, bool, bool> for Countdown {
+    fn holds(_m: Self, _pred: bool, left: u64) -> bool { left == 0 }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<bool>>, mut _fair: Vec<verify.Fairness<bool>>) {
+        props.push(.AlwaysEventually { pred: true })
+    }
+}
+
+priv struct Timer { state: DomainState = DomainState {} }
+
+impl verify.Sut<u64, Action> for Timer {
+    fn reset(mut sut: Self) { sut.state = DomainState {} }
+
+    fn apply(mut sut: Self, action: Action) fails { verify.Refused } {
+        let (next, _) = okiro.step(move sut.state, action)
+        sut.state = next
+    }
+
+    fn observe(sut: Self) -> u64 {
+        match sut.state.session {
+            .Idle => 0u64
+            .ActiveTimed { remaining_secs, .. } if remaining_secs > 0 => remaining_secs
+            _ => MAX_SECS
+        }
+    }
+}
+
+test "proof countdown reaches idle in exactly the remaining ticks" {
+    let spec = verify.spec<Countdown, u64, Action>(Countdown {})
+    let graph = spec.explore(.{ name: "countdown" })
+    assert graph.states_len() == 61 && graph.generated_edges() == 120
+    spec.liveness(graph, .{ name: "expiry" })
+    let timer = Timer {}
+    spec.conform(graph, mut timer, .{ name: "timer" })
+}
+
+test "proof liveness rejects a stalled timer" {
+    let spec = verify.spec<Countdown, u64, Action>(Countdown { stalled: true })
+    let graph = spec.explore(.{})
+    let verdict = spec.try_liveness(graph, .{})
+    verify.breaks("stalled timer", verdict, .{}).assert_caught()
+}
+
+test "proof arbitrary positive countdowns decrease exactly until expiry" {
+    verify.property(.{ seed: 48, trials: 2000 }) { mut t =>
+        let remaining = t.uint_span(1u64, MAX_SECS)
+        let dt = t.uint_span(1u64, MAX_SECS)
+        let (running, _) = step(DomainState {}, .StartTimed(remaining))
+        let (next, effects) = step(move running, .Tick(dt))
+        if dt >= remaining {
+            next.session == .Idle && next.stats.session_durations == [remaining] && effects.sound == .End
+        } else {
+            next.session == .ActiveTimed { started_at: 0, elapsed_secs: dt, remaining_secs: remaining - dt } &&
+                next.stats == Stats {} && effects.sound == .None
+        }
+    }
+}
