@@ -1,0 +1,48 @@
+namespace okiro
+
+test "strict config supplies defaults and decodes all seven fields" {
+    assert parse_config("{}") == .Ok(Config {})
+    assert parse_config(" \t{\r\n \"sounds\" : false }\n") == .Ok(Config { sounds: false })
+    let text = "{\"default_duration\":\"1h30m\",\"allow_display_sleep\":false,\"lid_mode\":\"ac\",\"low_battery_percent\":99,\"ignore_battery_on_ac\":false,\"sounds\":false,\"show_bar_timer\":true}"
+    assert parse_config(text) == .Ok(Config {
+        default_duration: .Timed(5400), allow_display_sleep: false, lid_mode: .AcOnly,
+        low_battery_percent: 99, ignore_battery_on_ac: false, sounds: false, show_bar_timer: true
+    })
+    assert parse_config("{\"low_battery_percent\":0}") == .Ok(Config { low_battery_percent: 0 })
+    assert parse_config("{\"default_duration\":\"indefinite\",\"lid_mode\":\"battery\"}") == .Ok(Config {})
+    assert parse_config("{\"lid\\u005fmode\":\"o\\u0066f\"}") == .Ok(Config { lid_mode: .Off })
+}
+
+test "strict config names unknown and duplicate keys after decoding escapes" {
+    for key in ["showBarTimer", "sound", "lid", "unknown", "SOUNDS"] {
+        assert parse_config("{\"$key\":false}") == .Err("unknown config key '$key'")
+    }
+    assert parse_config("{\"sounds\":false,\"sounds\":true}") == .Err("duplicate config key 'sounds'")
+    assert parse_config("{\"sounds\":true,\"\\u0073ounds\":true}") == .Err("duplicate config key 'sounds'")
+    assert parse_config("{\"a\\\"b\":null}") == .Err("unknown config key 'a\"b'")
+}
+
+test "strict config rejects type coercion, invalid modes and invalid durations" {
+    for key in ["allow_display_sleep", "ignore_battery_on_ac", "sounds", "show_bar_timer"] {
+        for value in ["\"true\"", "1", "0", "null", "[]", "{}"] {
+            assert parse_config("{\"$key\":$value}").is_err()
+        }
+    }
+    for value in ["-1", "100", "18446744073709551616", "10.0", "1.5", "1e1", "true", "\"10\"", "null"] {
+        assert parse_config("{\"low_battery_percent\":$value}").is_err()
+    }
+    for value in ["\"inf\"", "\"0s\"", "\"1m2h\"", "\"30\"", "\"-1h\"", "\"18446744073709551616s\"", "30", "false", "null"] {
+        assert parse_config("{\"default_duration\":$value}").is_err()
+    }
+    for value in ["\"AC\"", "\"AcOnly\"", "\"on\"", "null", "true", "1"] {
+        assert parse_config("{\"lid_mode\":$value}").is_err()
+    }
+}
+
+test "strict config requires a single well formed JSON object" {
+    for invalid in ["", " ", "null", "\"{}\"", "[]", "false", "3", "{", "{sounds:true}", "{\"sounds\":}",
+        "{\"sounds\":true,}", "{\"sounds\":true \"lid_mode\":\"ac\"}", "{} garbage", "{}{}", "{} 0", "{}\x00",
+        "{\"lid_mode\":\"a\\qc\"}", "{\"lid_mode\":\"\\uD800\"}", "{\"low_battery_percent\":01}"] {
+        assert parse_config(invalid).is_err()
+    }
+}

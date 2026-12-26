@@ -1,8 +1,9 @@
 namespace okiro
 
-const HELP: str = "okiro [--socket PATH] [--state-dir DIR] COMMAND\n  daemon                         Run in the foreground\n  toggle | end                   Toggle or end a session\n  start [indefinite|DURATION] [--keep-display] [--lid off|ac|battery]\n  extend DURATION                Add time (45m, 2h, 1h30m, 90s)\n  set display-sleep allow|prevent|true|false|toggle\n  set lid off|ac|battery|cycle\n  set low-battery-threshold 5|10|15|20|25|cycle\n  set low-battery|ignore-battery-on-ac|sounds|bar-timer on|off|true|false|toggle\n  status [--json] | stats | reset-stats\n  bar-sync | bar-click left|right\n  --help, -h | --version, -V"
+const HELP: str = "okiro [--config PATH] [--socket PATH] [--state-dir DIR] COMMAND\n  daemon                         Run in the foreground\n  toggle | end                   Toggle or end a session\n  start [indefinite|DURATION] [--keep-display] [--lid off|ac|battery]\n  extend DURATION                Add time (45m, 2h, 1h30m, 90s)\n  reload                         Read the config file again\n  status [--json] | stats | reset-stats | bar-sync\n  --help, -h | --version, -V"
 
 struct Invocation {
+    config: str = ""
     socket: str = ""
     directory: str = ""
     args: Vec<str> = []
@@ -13,12 +14,13 @@ fn invocation(args: Vec<str>) -> Result<Invocation, str> {
     let i = 0u64
     while i < args.len() {
         let item = args[i]
-        if item == "--state-dir" || item == "--socket" {
+        if item is "--state-dir" | "--socket" | "--config" {
             i = i + 1
             if i == args.len() || args[i].is_empty() || args[i].starts_with("--") {
                 return .Err("missing path for $item")
             }
             if item == "--socket" { result.socket = args[i].clone() }
+            else if item == "--config" { result.config = args[i].clone() }
             else { result.directory = args[i].clone() }
         } else {
             result.args.push(item.clone())
@@ -29,27 +31,18 @@ fn invocation(args: Vec<str>) -> Result<Invocation, str> {
 }
 
 enum Command {
-    Start { duration: Duration, keep_display: bool, lid: Option<LidMode> }
+    Start { duration: Duration, overrides: SessionOverrides }
     Change { action: Action }
     Status { json: bool }
     Stats
+    Reload
     Sync
     Invalid { message: str }
 }
 
-priv fn lid_mode(value: str) -> Option<LidMode> {
-    match value {
-        "off" => .Some(.Off)
-        "ac" => .Some(.AcOnly)
-        "battery" => .Some(.Battery)
-        _ => .None
-    }
-}
-
 priv fn start_command(args: Vec<str>) -> Command {
     let duration: Duration = .Indefinite
-    let keep_display = false
-    let lid: Option<LidMode> = .None
+    let overrides = SessionOverrides {}
     let i = 1u64
     if i < args.len() && !args[i].starts_with("--") {
         let .Some(parsed) = parse_duration(args[i]) else { return .Invalid("invalid duration '${args[i]}'") }
@@ -57,64 +50,22 @@ priv fn start_command(args: Vec<str>) -> Command {
         i = i + 1
     }
     while i < args.len() {
-        if args[i] == "--keep-display" && !keep_display {
-            keep_display = true
-        } else if args[i] == "--lid" && lid.is_none() {
+        if args[i] == "--keep-display" && !overrides.keep_display {
+            overrides.keep_display = true
+        } else if args[i] == "--lid" && overrides.lid.is_none() {
             i = i + 1
             if i == args.len() { return .Invalid("--lid needs off, ac or battery") }
-            lid = lid_mode(args[i])
-            if lid.is_none() { return .Invalid("--lid needs off, ac or battery") }
+            overrides.lid = lid_mode(args[i])
+            if overrides.lid.is_none() { return .Invalid("--lid needs off, ac or battery") }
         } else {
             return .Invalid("unknown or duplicate start option '${args[i]}'")
         }
         i = i + 1
     }
-    .Start { duration, keep_display, lid }
+    .Start { duration, overrides }
 }
 
-priv fn setting(key: str, value: str, p: Prefs) -> Command {
-    if key == "display-sleep" {
-        return match value {
-            "allow" | "true" => .Change(.SetAllowDisplaySleep(true))
-            "prevent" | "false" => .Change(.SetAllowDisplaySleep(false))
-            "toggle" => .Change(.ToggleDisplaySleep)
-            _ => .Invalid("display-sleep needs allow, prevent, true, false or toggle")
-        }
-    }
-    if key == "lid" {
-        if value == "cycle" { return .Change(.CycleLidMode) }
-        let .Some(mode) = lid_mode(value) else { return .Invalid("lid needs off, ac, battery or cycle") }
-        return .Change(.SetLidMode(mode))
-    }
-    if key == "low-battery-threshold" {
-        if value == "cycle" { return .Change(.CycleLowBatteryThreshold) }
-        if value is "5" | "10" | "15" | "20" | "25" {
-            return .Change(.SetLowBatteryThreshold(std.num.parse_i32(value) ?? 10))
-        }
-        return .Invalid("low-battery-threshold needs 5, 10, 15, 20, 25 or cycle")
-    }
-    let current = match key {
-        "low-battery" => p.end_on_low_battery
-        "ignore-battery-on-ac" => p.ignore_battery_on_ac
-        "sounds" => p.sounds_enabled
-        "bar-timer" => p.show_bar_timer
-        _ => return .Invalid("unknown setting '$key'")
-    }
-    let enabled = match value {
-        "on" | "true" => true
-        "off" | "false" => false
-        "toggle" => !current
-        _ => return .Invalid("$key needs on, off, true, false or toggle")
-    }
-    match key {
-        "low-battery" => .Change(.SetLowBatteryEnabled(enabled))
-        "ignore-battery-on-ac" => .Change(.SetIgnoreBatteryOnAc(enabled))
-        "sounds" => .Change(.SetSoundsEnabled(enabled))
-        _ => .Change(.SetShowBarTimer(enabled))
-    }
-}
-
-fn parse_command(args: Vec<str>, prefs: Prefs) -> Command {
+fn parse_command(args: Vec<str>) -> Command {
     let n = args.len()
     if n == 0 { return .Invalid("missing command, see --help") }
     match args[0] {
@@ -125,15 +76,59 @@ fn parse_command(args: Vec<str>, prefs: Prefs) -> Command {
             .Some(.Timed(seconds)) => .Change(.Extend(seconds))
             _ => .Invalid("extend needs a positive duration such as 30m")
         }
-        "set" if n == 3 => setting(args[1], args[2], prefs)
+        "reload" if n == 1 => .Reload
         "status" if n == 1 || (n == 2 && args[1] == "--json") => .Status(n == 2)
         "stats" if n == 1 => .Stats
         "reset-stats" if n == 1 => .Change(.ResetStats)
         "bar-sync" if n == 1 => .Sync
-        "bar-click" if n == 2 && args[1] == "left" => .Sync
-        "bar-click" if n == 2 && args[1] == "right" => .Change(.QuickToggle)
         _ => .Invalid("unknown command or invalid arguments for '${args[0]}', see --help")
     }
+}
+
+priv fn lid_name(lid: LidMode) -> str {
+    match lid {
+        .Off => "off"
+        .AcOnly => "ac"
+        .Battery => "battery"
+    }
+}
+
+fn duration_text(duration: Duration) -> str {
+    let .Timed(secs) = duration else { return "indefinite" }
+    let text = ""
+    if secs >= 3600 { text.push("${secs / 3600}h") }
+    if secs / 60 % 60 != 0 { text.push("${secs / 60 % 60}m") }
+    if secs % 60 != 0 { text.push("${secs % 60}s") }
+    text
+}
+
+@derive(std.Json)
+priv struct ConfigJson {
+    default_duration: str
+    allow_display_sleep: bool
+    lid_mode: str
+    low_battery_percent: i32
+    ignore_battery_on_ac: bool
+    sounds: bool
+    show_bar_timer: bool
+}
+
+priv fn config_json(config: Config) -> ConfigJson {
+    ConfigJson {
+        default_duration: duration_text(config.default_duration)
+        allow_display_sleep: config.allow_display_sleep
+        lid_mode: lid_name(config.lid_mode)
+        low_battery_percent: config.low_battery_percent
+        ignore_battery_on_ac: config.ignore_battery_on_ac
+        sounds: config.sounds
+        show_bar_timer: config.show_bar_timer
+    }
+}
+
+@derive(std.Json)
+priv struct EffectivePolicy {
+    allow_display_sleep: bool
+    lid_mode: str
 }
 
 @derive(std.Json)
@@ -141,7 +136,9 @@ priv struct Status {
     state: str
     elapsed_secs: u64
     remaining_secs: u64
-    prefs: Prefs
+    config: ConfigJson
+    config_error: Option<str>
+    effective: Option<EffectivePolicy>
     stats: Stats
     battery: BatterySnapshot
     helper_available: bool
@@ -159,9 +156,19 @@ priv fn status(c: Controller, json: bool) -> str {
     if c.idle_display_id.is_some() { assertions.push("PreventUserIdleDisplaySleep") }
     if c.system_sleep_id.is_some() { assertions.push("PreventSystemSleep") }
     if !json {
-        let bar = project_bar(s, false)
+        let summary = match s.session {
+            .Idle => "Inactive"
+            .ActiveIndefinite { elapsed_secs, .. } => "Awake · Indefinitely · ${format_duration(elapsed_secs)}"
+            .ActiveTimed { remaining_secs, .. } => "Awake · ${format_duration(remaining_secs)} left"
+        }
+        let display = if s.allow_display_sleep() { "Allowed" } else { "Prevented" }
+        let lid = if s.lid_mode() == .Battery && !s.helper_available {
+            "AC only (set up battery helper)"
+        } else { lid_name(s.lid_mode()) }
+        let source = if s.battery.on_ac { "AC" } else { "Battery" }
+        let battery = if s.battery.has_battery { "$source ${s.battery.percent}%" } else { "No battery" }
         let held = if assertions.is_empty() { "none" } else { std.text.join(assertions, ", ") }
-        return "${bar.rows[0].label}\n${bar.rows[1].label}\nAssertions · $held\n${format_stats(s.stats)}"
+        return "$summary\nDisplay sleep $display · Lid $lid · $battery\nAssertions · $held\n${format_stats(s.stats)}"
     }
     let state = match s.session {
         .Idle => "idle"
@@ -174,7 +181,11 @@ priv fn status(c: Controller, json: bool) -> str {
     }
     std.json.encode(Status {
         state, elapsed_secs: s.session.elapsed(), remaining_secs,
-        prefs: s.prefs, stats: s.stats.clone(), battery: s.battery,
+        config: config_json(s.config), config_error: c.config_error.clone(),
+        effective: if s.session.active() {
+            .Some(EffectivePolicy { allow_display_sleep: s.allow_display_sleep(), lid_mode: lid_name(s.lid_mode()) })
+        } else { .None },
+        stats: s.stats.clone(), battery: s.battery,
         helper_available: s.helper_available, assertions,
         disable_sleep_active: c.disable_sleep_active, power_ok: c.power_ok,
         persist_pending: c.persist_pending, bar_ok: c.bar_ok
@@ -182,9 +193,9 @@ priv fn status(c: Controller, json: bool) -> str {
 }
 
 fn execute(mut c: Controller, args: Vec<str>) -> Reply
-    needs { PowerAssertions, SystemSleepControl, StateStore, SoundPlayer, BarSink } {
+    needs { PowerAssertions, SystemSleepControl, ConfigStore, StatsStore, SoundPlayer, BarSink } {
     let active = c.state.session.active()
-    let command = parse_command(args, c.state.prefs)
+    let command = parse_command(args)
     match command {
         .Invalid(message) => return rejected(message.clone())
         .Status(json) => return Reply { output: status(c, json) }
@@ -192,20 +203,18 @@ fn execute(mut c: Controller, args: Vec<str>) -> Reply
             let stats = c.state.stats
             return Reply { output: "${format_stats(stats)}\nTotal seconds · ${stats.total_run_time_secs}\nSession durations (seconds) · ${std.json.encode(stats.session_durations)}" }
         }
+        .Reload => {
+            c.reload_config()
+            if c.config_error is .Some(error) { return rejected(error.clone()) }
+        }
         .Sync => {
             c.refresh_bar()
             return Reply {}
         }
-        .Start { duration, keep_display, lid } => {
+        .Start { duration, overrides } => {
             if active && duration is .Timed(_) { return rejected("session already active, use extend or end") }
-            if keep_display { c.dispatch(.SetAllowDisplaySleep(false)) }
-            if lid is .Some(mode) { c.dispatch(.SetLidMode(mode)) }
-            let action: Action = match duration {
-                .Indefinite if active => .SwitchIndefinite
-                .Indefinite => .StartIndefinite
-                .Timed(secs) => .StartTimed(secs)
-            }
-            c.dispatch(action)
+            if active { c.dispatch(.SwitchIndefinite(overrides)) }
+            else { c.dispatch(.Start { duration, overrides }) }
             if !c.state.session.active() { return rejected("session blocked by low battery") }
         }
         .Change(action) => {
@@ -224,6 +233,6 @@ fn execute(mut c: Controller, args: Vec<str>) -> Reply
         }
     }
     if !c.power_ok { return rejected("power request failed, cleanup pending") }
-    if c.persist_pending { return rejected("could not save state.json") }
+    if c.persist_pending { return rejected("could not save stats.json") }
     Reply {}
 }

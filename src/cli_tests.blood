@@ -5,41 +5,43 @@ test "client validates globals, subcommands and malformed start options before c
     let .Ok(inv) = invocation(args) else { assert false; return }
     assert inv.directory == "/test folder" && inv.socket == "s" && inv.args == ["start", "1h", "--lid", "ac"]
     assert invocation(["--socket"]).is_err() && invocation(["--state-dir", ""]).is_err()
-    let prefs = Prefs {}
+    let .Ok(daemon) = invocation(["--config", "/test/config.json", "daemon"]) else { assert false; return }
+    assert daemon.config == "/test/config.json" && daemon.args == ["daemon"]
+    assert invocation(["--config"]).is_err()
     let invalid: Vec<Vec<str>> = [["start", "0m"], ["start", "1h", "--lid"], ["start", "--lid", "cycle"],
         ["start", "--keep-display", "--keep-display"], ["start", "1m", "1h"],
-        ["extend", "inf"], ["bar-click", "other"], ["set", "bar-timer", "yes"],
-        ["set", "display-sleep", "on"], ["set", "lid", "always"], ["stats", "extra"],
-        ["set", "low-battery-threshold", "12"], ["set", "unknown", "toggle"]]
-    for bad in invalid {
-        assert parse_command(bad, prefs) is .Invalid(_)
-    }
+        ["extend", "indefinite"], ["bar-sync", "extra"], ["unknown"],
+        ["stats", "extra"], ["reload", "extra"]]
+    for bad in invalid { assert parse_command(bad) is .Invalid(_) }
 }
 
-test "boolean preference aliases and toggles use the latest daemon state" {
+test "status reports config and session policy independently through reload and end" {
     provide { InMemory } {
+        SimulationControl.configure(Simulation { helper: true, config_text: "{\"default_duration\":\"1h30m5s\"}" })
         let c = Controller.startup()
-        for key in ["sounds", "low-battery", "ignore-battery-on-ac", "bar-timer"] {
-            for value in ["true", "off", "on", "false", "toggle"] {
-                assert execute(mut c, ["set", key.clone(), value.clone()]).ok
-                let prefs = c.state.prefs
-                let actual = match key {
-                    "sounds" => prefs.sounds_enabled
-                    "low-battery" => prefs.end_on_low_battery
-                    "ignore-battery-on-ac" => prefs.ignore_battery_on_ac
-                    _ => prefs.show_bar_timer
-                }
-                assert actual == (value == "true" || value == "on" || value == "toggle")
-            }
-        }
-        for pct in [5i32, 10i32, 15i32, 20i32, 25i32] {
-            assert execute(mut c, ["set", "low-battery-threshold", "$pct"]).ok
-            assert c.state.prefs.low_battery_threshold == pct
-        }
-        for value in ["false", "true", "prevent", "allow", "toggle"] {
-            assert execute(mut c, ["set", "display-sleep", value.clone()]).ok
-            assert c.state.prefs.allow_display_sleep == (value == "true" || value == "allow")
-        }
+        let idle = execute(mut c, ["status", "--json"]).output
+        assert idle.contains("\"effective\":null") && idle.contains("\"config_error\":null")
+        assert idle.contains("\"default_duration\":\"1h30m5s\"") && idle.contains("\"lid_mode\":\"battery\"")
+        assert execute(mut c, ["start", "1m", "--keep-display", "--lid", "ac"]).ok
+        assert !c.state.allow_display_sleep() && c.state.lid_mode() == .AcOnly
+        let active = execute(mut c, ["status", "--json"]).output
+        assert active.contains("\"effective\":{\"allow_display_sleep\":false,\"lid_mode\":\"ac\"}")
+        assert active.contains("\"allow_display_sleep\":true") && active.contains("\"lid_mode\":\"battery\"")
+        let sim = SimulationControl.inspect()
+        sim.config_text = "{\"badKey\":0}"
+        SimulationControl.configure(sim)
+        assert !execute(mut c, ["reload"]).ok
+        assert execute(mut c, ["status", "--json"]).output.contains("badKey")
+        assert !c.state.allow_display_sleep() && c.state.lid_mode() == .AcOnly
+        sim.config_text = "{}"
+        SimulationControl.configure(sim)
+        assert execute(mut c, ["reload"]).ok
+        assert c.config_error.is_none() && c.state.overrides == SessionOverrides {}
+        assert c.state.session.active() && c.disable_sleep_active && c.idle_system_id.is_some()
+        assert execute(mut c, ["end"]).ok
+        assert execute(mut c, ["start", "--keep-display", "--lid", "off"]).ok
+        assert execute(mut c, ["toggle"]).ok
+        assert c.state.overrides == SessionOverrides {} && SimulationControl.inspect().saves == 0
         assert c.shutdown()
     }
 }
@@ -77,22 +79,20 @@ test "monotonic tick preserves the fractional remainder and catches up after a d
     }
 }
 
-test "bar updates preserve SketchyBar popup visibility and replay all rows" {
+test "bar sync replays only the icon, color, label and label visibility" {
     provide { InMemory } {
         let c = Controller.startup()
-        c.external_popup = true
-        let commands: Vec<Vec<str>> = [["bar-click", "left"], ["bar-click", "right"], ["bar-sync"]]
-        for cmd in commands {
-            let previous = SimulationControl.inspect().batches
-            assert execute(mut c, cmd).ok
-            let sim = SimulationControl.inspect()
-            assert sim.batches == previous + 1 && sim.batch.len() == 126
-            assert !sim.batch.contains("popup.drawing=off") && !sim.batch.contains("popup.drawing=on")
-            assert sim.batch.contains("okiro.footer") && sim.batch.contains("okiro.header")
-        }
-        assert c.state.session is .ActiveIndefinite { .. }
+        assert SimulationControl.inspect().batch == ["--set", "okiro", "icon=󰒲", "icon.color=0xffa6adc8", "label=", "label.drawing=off"]
+        assert execute(mut c, ["toggle"]).ok
+        assert SimulationControl.inspect().batch == ["--set", "okiro", "icon=󰅶", "icon.color=0xfff9e2af", "label=", "label.drawing=off"]
+        c.dispatch(.ReloadConfig(Config { show_bar_timer: true }))
+        c.dispatch(.Tick(30))
+        let previous = SimulationControl.inspect().batches
+        assert execute(mut c, ["bar-sync"]).ok
+        let sim = SimulationControl.inspect()
+        assert sim.batches == previous + 1
+        assert sim.batch == ["--set", "okiro", "icon=󰅶", "icon.color=0xfff9e2af", "label=30s", "label.drawing=on"]
         assert c.shutdown()
-        assert SimulationControl.inspect().batch.contains("popup.drawing=off")
     }
 }
 
@@ -110,8 +110,29 @@ test "an overnight clock jump expires a timed session at its deadline exactly on
         assert SimulationControl.inspect().active.is_empty()
         advance(mut c, mut anchor, wake + 1000000000)
         assert c.shutdown()
-        assert SimulationControl.inspect().saved.stats == Stats {
+        assert SimulationControl.inspect().saved == Stats {
             session_count: 1, total_run_time_secs: 3600, session_durations: [3600]
         }
+    }
+}
+
+test "proof status config round trips through the strict schema without losing seconds" {
+    verify.property(.{ seed: 834, trials: 1000 }) { mut t =>
+        let seconds = t.uint_span(1u64, MAX_SECS)
+        let mode = match seconds % 3 {
+            0 => LidMode.Off
+            1 => LidMode.AcOnly
+            _ => LidMode.Battery
+        }
+        let config = Config {
+            default_duration: .Timed(seconds)
+            lid_mode: mode
+            allow_display_sleep: seconds % 2 == 0
+            low_battery_percent: t.uint_span(0u64, 99u64).to_i32()
+            ignore_battery_on_ac: seconds % 5 == 0
+            sounds: seconds % 7 == 0
+            show_bar_timer: seconds % 11 == 0
+        }
+        parse_config(std.json.encode(config_json(config))) == .Ok(config)
     }
 }

@@ -21,7 +21,7 @@ test "IOKit reads the internal battery" {
 test "Mach sink rejects absent service without sending to the live bar" {
     provide { std.sys.Env.Test, SketchyBarMach, BarSink.Mach } {
         std.sys.Env.Test.set("BAR_NAME", "okiro-test-nonexistent")
-        let args = encode_bar_args(project_bar(DomainState {}, false))
+        let args = encode_bar_args(project_bar(DomainState {}))
         for _ in 0u64..3u64 { assert !BarSink.send_batch(args) }
     }
 }
@@ -47,43 +47,45 @@ test "disk store atomically replaces state and recovers from invalid JSON" {
         let temp = std.r#test.TempDir.new_in(root, "store")?
         defer temp.close()?
         let dir = temp.join("settings")?
-        let path = std.path.join(dir, "state.json")
-        provide { StateStore.Disk(dir.clone()) } {
-            assert StateStore.load() == StoredState {}
-            let state = StoredState {
-                prefs: Prefs { lid_mode: .Battery, low_battery_threshold: 25, sounds_enabled: false, show_bar_timer: true }
-                stats: Stats { session_count: 2, total_run_time_secs: 181, session_durations: [61, 120] }
-            }
-            assert StateStore.save(state)
-            assert StateStore.load() == state
+        let path = std.path.join(dir, "stats.json")
+        provide { StatsStore.Disk(dir.clone()) } {
+            assert StatsStore.load() == Stats {}
+            let state = Stats { session_count: 2, total_run_time_secs: 181, session_durations: [61, 120] }
+            assert StatsStore.save(state)
+            assert StatsStore.load() == state
             let first = std.sys.Fs.stat(path)?
-            assert StateStore.save(StoredState {})
+            assert StatsStore.save(Stats {})
             assert std.sys.Fs.stat(path)?.inode != first.inode
             assert std.sys.Fs.list(dir)?.len() == 1
-            assert StateStore.load() == StoredState {}
-            for invalid in ["", "garbage", "{", "{\"prefs\":", "null", "[]", "${std.json.encode(state)}?"] {
+            assert StatsStore.load() == Stats {}
+            for invalid in ["", "garbage", "{", "{\"config\":", "null", "[]", "${std.json.encode(state)}?"] {
                 std.sys.write_text(path, invalid)?
-                assert StateStore.load() == StoredState {}
+                assert StatsStore.load() == Stats {}
             }
             let bad = state.clone()
-            bad.prefs.low_battery_threshold = 99
+            bad.session_count = 99
             std.sys.write_text(path, std.json.encode(bad))?
-            assert StateStore.load() == StoredState {}
-            bad.prefs.low_battery_threshold = 10
-            bad.stats.total_run_time_secs = 0
+            assert StatsStore.load() == Stats {}
+            bad.session_count = 2
+            bad.total_run_time_secs = 0
             std.sys.write_text(path, std.json.encode(bad))?
-            assert StateStore.load() == StoredState {}
+            assert StatsStore.load() == Stats {}
         }
     }
 }
 
 test "state path resolves explicit override, environment, then home" {
     provide { std.sys.Env.Test } {
+        assert config_path("") == .None
         assert state_dir("") == .None
         std.sys.Env.Test.set("HOME", "/home/example")
         assert state_dir("") == .Some("/home/example/Library/Application Support/okiro")
         std.sys.Env.Test.set("OKIRO_STATE_DIR", "/custom")
         assert state_dir("") == .Some("/custom")
+        assert config_path("") == .Some("/home/example/.config/okiro/config.json")
+        std.sys.Env.Test.set("OKIRO_CONFIG", "/custom/config.json")
+        assert config_path("") == .Some("/custom/config.json")
+        assert config_path("/explicit") == .Some("/explicit")
         assert state_dir("/explicit") == .Some("/explicit")
     }
 }
@@ -126,12 +128,33 @@ test "isolated macOS layers start and shut down idle with sound muted" {
         defer temp.close()?
         provide { CoreFoundation, DarwinPower, SystemAudio, SketchyBarMach,
             PowerAssertions.IOKit, BatteryMonitor.IOKit, SystemSleepControl.Mac,
-            StateStore.Disk(temp.path().clone()), SoundPlayer.Mac, BarSink.Mach } {
+            ConfigStore.Disk(temp.join("config.json")?), StatsStore.Disk(temp.path().clone()), SoundPlayer.Mac, BarSink.Mach } {
             let c = Controller.startup()
             assert c.state.session == .Idle && !c.bar_ok && c.power_ok && c.state.battery.has_battery
             SoundPlayer.play(.Start)
             assert c.shutdown()
-            assert std.sys.Fs.exists(temp.join("state.json")?)?
+            assert !std.sys.Fs.exists(temp.join("stats.json")?)?
+        }
+    }
+}
+
+test "disk config distinguishes missing files, read failures and invalid content" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve(".blood")?, "config")?
+        defer temp.close()?
+        let path = temp.join("config.json")?
+        provide { ConfigStore.Disk(path.clone()) } {
+            assert ConfigStore.load_config() == .Ok(Config {})
+            assert !std.sys.Fs.exists(path)?
+            std.sys.write_text(path, "{")?
+            assert ConfigStore.load_config().is_err()
+            let text = "{\"sounds\":false}"
+            std.sys.write_text(path, text)?
+            assert ConfigStore.load_config() == .Ok(Config { sounds: false })
+            assert std.sys.Fs.read_text(path)? == text
+        }
+        provide { ConfigStore.Disk(temp.path().clone()) } {
+            assert ConfigStore.load_config().is_err()
         }
     }
 }

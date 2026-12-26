@@ -7,7 +7,8 @@ pub extern service LocalIpc {
     fn now_ns() -> u64 = "okiro_now_ns";
     fn uid() -> u32 = "geteuid";
     fn exchange(path: [u8], request: [u8], mut response: [u8]) -> i32 = "okiro_exchange";
-    fn open_server(path: [u8]) -> i32 = "okiro_open_server";
+    fn open_server(path: [u8], config: [u8]) -> i32 = "okiro_open_server";
+    fn sync_config() = "okiro_sync_config";
     fn next_event(mut request: [u8]) -> i32 = "okiro_next_event";
     fn reply(response: [u8]) = "okiro_reply";
     fn arm_tick() -> i32 = "okiro_arm_tick";

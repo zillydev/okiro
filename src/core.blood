@@ -6,8 +6,7 @@ pub struct Controller {
     pub idle_display_id: Option<u32> = .None
     pub system_sleep_id: Option<u32> = .None
     pub disable_sleep_active: bool = false
-    pub external_popup: bool = false
-    pub popup_open: bool = false
+    pub config_error: Option<str> = .None
     pub persist_pending: bool = false
     pub power_ok: bool = true
     pub bar_ok: bool = false
@@ -60,31 +59,31 @@ priv fn reconcile_power(mut c: Controller) -> bool needs { PowerAssertions, Syst
     true
 }
 
-priv fn publish(mut c: Controller) needs { StateStore, BarSink } {
+priv fn publish(mut c: Controller) needs { StatsStore, BarSink } {
     if c.persist_pending {
-        let saved = StoredState { prefs: c.state.prefs, stats: c.state.stats.clone() }
-        c.persist_pending = !StateStore.save(saved)
+        c.persist_pending = !StatsStore.save(c.state.stats)
     }
     c.refresh_bar()
 }
 
 fn Controller.refresh_bar(mut c: Controller) needs { BarSink } {
-    // SketchyBar owns popup visibility between launch and shutdown, including mouse exits.
-    let model = project_bar(c.state, c.popup_open)
-    let args = if c.external_popup { bar_updates(model, false) } else { encode_bar_args(model) }
-    c.bar_ok = BarSink.send_batch(args)
+    c.bar_ok = BarSink.send_batch(encode_bar_args(project_bar(c.state)))
 }
 
 pub fn Controller.startup() -> Controller
-    needs { PowerAssertions, BatteryMonitor, SystemSleepControl, StateStore, BarSink } {
-    let stored = StateStore.load()
+    needs { PowerAssertions, BatteryMonitor, SystemSleepControl, ConfigStore, StatsStore, BarSink } {
     let state = DomainState {
-        prefs: stored.prefs, stats: stored.stats,
+        stats: StatsStore.load()
         helper_available: SystemSleepControl.is_helper_available()
+    }
+    let config_error: Option<str> = .None
+    match ConfigStore.load_config() {
+        .Ok(config) => state.config = config
+        .Err(message) => config_error = .Some(message.clone())
     }
     let orphan = sleep_may_be_disabled()
     let (idle, recovery) = step(move state, .StartupRecover(orphan))
-    let c = Controller { state: idle, disable_sleep_active: recovery.clear_disable_sleep_orphan }
+    let c = Controller { state: idle, config_error, disable_sleep_active: recovery.clear_disable_sleep_orphan }
     c.power_ok = reconcile_power(mut c)
     c.state.battery = BatteryMonitor.snapshot()
     publish(mut c)
@@ -92,7 +91,8 @@ pub fn Controller.startup() -> Controller
 }
 
 pub fn Controller.dispatch(mut c: Controller, action: Action)
-    needs { PowerAssertions, SystemSleepControl, StateStore, SoundPlayer, BarSink } {
+    needs { PowerAssertions, SystemSleepControl, StatsStore, SoundPlayer, BarSink } {
+    if action is .ReloadConfig(_) { c.config_error = .None }
     let (next, effects) = step(move c.state, action)
     c.state = next
     if effects.clear_disable_sleep_orphan { c.disable_sleep_active = true }
@@ -102,8 +102,16 @@ pub fn Controller.dispatch(mut c: Controller, action: Action)
     publish(mut c)
 }
 
+pub fn Controller.reload_config(mut c: Controller)
+    needs { ConfigStore, PowerAssertions, SystemSleepControl, StatsStore, SoundPlayer, BarSink } {
+    match ConfigStore.load_config() {
+        .Ok(config) => c.dispatch(.ReloadConfig(config))
+        .Err(message) => c.config_error = .Some(message.clone())
+    }
+}
+
 fn Controller.poll_power(mut c: Controller)
-    needs { PowerAssertions, BatteryMonitor, SystemSleepControl, StateStore, SoundPlayer, BarSink } {
+    needs { PowerAssertions, BatteryMonitor, SystemSleepControl, StatsStore, SoundPlayer, BarSink } {
     // Apply the cutoff before a newly available helper can enable closed-lid operation.
     c.dispatch(.BatteryUpdate(BatteryMonitor.snapshot()))
     let available = SystemSleepControl.is_helper_available()
@@ -111,9 +119,7 @@ fn Controller.poll_power(mut c: Controller)
 }
 
 pub fn Controller.shutdown(mut c: Controller) -> bool
-    needs { PowerAssertions, SystemSleepControl, StateStore, SoundPlayer, BarSink } {
-    c.external_popup = false
-    c.popup_open = false
+    needs { PowerAssertions, SystemSleepControl, StatsStore, SoundPlayer, BarSink } {
     c.dispatch(.Shutdown)
     if !c.power_ok { c.power_ok = reconcile_power(mut c) }
     c.power_ok && !c.persist_pending

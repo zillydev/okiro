@@ -8,7 +8,7 @@ impl verify.Model<u64, Action> for Countdown {
 
     fn actions(_m: Self, left: u64, mut out: Vec<Action>) {
         if left == 0 {
-            for seconds in 1u64..=60u64 { out.push(.StartTimed(seconds)) }
+            for seconds in 1u64..=60u64 { out.push(.Start { duration: .Timed(seconds), overrides: SessionOverrides {} }) }
         } else {
             out.push(.Tick(1))
         }
@@ -16,7 +16,7 @@ impl verify.Model<u64, Action> for Countdown {
 
     fn step(m: Self, left: u64, action: Action) -> Option<u64> {
         match action {
-            .StartTimed(n) if left == 0 && n > 0 && n <= 60 => .Some(n)
+            .Start { duration: .Timed(n), .. } if left == 0 && n > 0 && n <= 60 => .Some(n)
             .Tick(1) if left > 0 => .Some(if m.stalled { left } else { left - 1 })
             _ => .None
         }
@@ -26,7 +26,7 @@ impl verify.Model<u64, Action> for Countdown {
 impl verify.Named<Action> for Countdown {
     fn action_name(_m: Self, action: Action) -> str {
         match action {
-            .StartTimed(n) => "start ${n}s"
+            .Start { duration: .Timed(n), .. } => "start ${n}s"
             _ => "tick"
         }
     }
@@ -79,7 +79,8 @@ test "proof arbitrary positive countdowns decrease exactly until expiry" {
     verify.property(.{ seed: 48, trials: 2000 }) { mut t =>
         let remaining = t.uint_span(1u64, MAX_SECS)
         let dt = t.uint_span(1u64, MAX_SECS)
-        let (running, _) = step(DomainState {}, .StartTimed(remaining))
+        let (ready, _) = step(DomainState {}, .ReloadConfig(Config { default_duration: .Timed(remaining) }))
+        let (running, _) = step(move ready, .QuickToggle)
         let (next, effects) = step(move running, .Tick(dt))
         if dt >= remaining {
             next.session == .Idle && next.stats.session_durations == [remaining] && effects.sound == .End

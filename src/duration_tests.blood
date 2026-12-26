@@ -1,8 +1,8 @@
 namespace okiro
 
-test "duration presets, aliases and compound units" {
+test "duration presets and compound units" {
     assert parse_duration("indefinite") == .Some(.Indefinite)
-    assert parse_duration("inf") == .Some(.Indefinite)
+    assert parse_duration("inf") == .None
     assert parse_duration("15m") == .Some(.Timed(900))
     assert parse_duration("30m") == .Some(.Timed(1800))
     assert parse_duration("45m") == .Some(.Timed(2700))
@@ -55,7 +55,7 @@ test "proof positive seconds round trip and compact labels discard less than a m
         let secs = t.uint_span(1u64, MAX_SECS)
         let label = format_duration(secs).replace(" ", "")
         let shown = if secs < 60 { secs } else { secs - secs % 60 }
-        parse_duration("${secs}s") == .Some(.Timed(secs)) && parse_duration(label) == .Some(.Timed(shown))
+        parse_duration(duration_text(.Timed(secs))) == .Some(.Timed(secs)) && parse_duration(label) == .Some(.Timed(shown))
     }
 }
 

@@ -17,7 +17,9 @@ pub struct Simulation {
     pub double_release: bool = false
     pub changes: Vec<bool> = []
     pub sounds: Vec<SoundCue> = []
-    pub saved: StoredState = StoredState {}
+    pub config_text: str = "{}"
+    pub fail_config: bool = false
+    pub saved: Stats = Stats {}
     pub saves: u64 = 0
     pub batch: Vec<str> = []
     pub batches: u64 = 0
@@ -28,7 +30,7 @@ pub service SimulationControl {
     fn configure(settings: Simulation);
 }
 
-pub layer InMemory: PowerAssertions, BatteryMonitor, SystemSleepControl, StateStore, SoundPlayer, BarSink, SimulationControl {
+pub layer InMemory: PowerAssertions, BatteryMonitor, SystemSleepControl, ConfigStore, StatsStore, SoundPlayer, BarSink, SimulationControl {
     let state: std.sync.Shared<std.sync.Mutex<Simulation>> = std.sync.Shared.new_mutex<Simulation>(Simulation {})
 
     fn inspect() -> Simulation { state.with_mutex { mut s => s.clone() } }
@@ -71,8 +73,14 @@ pub layer InMemory: PowerAssertions, BatteryMonitor, SystemSleepControl, StateSt
         }
     }
 
-    fn load() -> StoredState { state.with_mutex { mut s => s.saved.clone() } }
-    fn save(saved: StoredState) -> bool {
+    fn load_config() -> Result<Config, str> {
+        state.with_mutex { mut s =>
+            if s.fail_config { Result<Config, str>.Err("cannot read config") } else { parse_config(s.config_text) }
+        }
+    }
+
+    fn load() -> Stats { state.with_mutex { mut s => s.saved.clone() } }
+    fn save(saved: Stats) -> bool {
         state.with_mutex { mut s =>
             if !s.fail_save {
                 s.saved = saved.clone()

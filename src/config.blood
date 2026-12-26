@@ -1,0 +1,79 @@
+namespace okiro
+
+fn lid_mode(value: str) -> Option<LidMode> {
+    match value {
+        "off" => .Some(.Off)
+        "ac" => .Some(.AcOnly)
+        "battery" => .Some(.Battery)
+        _ => .None
+    }
+}
+
+pub fn parse_config(text: str) -> Result<Config, str> {
+    // The ordered JSON members retain duplicates even when keys use different escapes.
+    let decoded = try std.json.decode<std.json.Value>(text)
+    if decoded is .Err(error) { return .Err("invalid config JSON: ${error.format_in(text)}") }
+    let .Ok(.Object { keys, values }) = move decoded else { return .Err("config must be a JSON object") }
+    let config = Config {}
+    for i in 0u64..keys.len() {
+        let key = keys[i]
+        for j in 0u64..i {
+            if key == keys[j] { return .Err("duplicate config key '$key'") }
+        }
+        let value = values[i]
+        match key {
+            "default_duration" => {
+                let .Str(input) = value else { return .Err("$key must be a string") }
+                let .Some(duration) = parse_duration(input) else {
+                    return .Err("$key must be indefinite or a positive duration such as 1h30m")
+                }
+                config.default_duration = duration
+            }
+            "lid_mode" => {
+                let .Str(input) = value else { return .Err("$key must be a string") }
+                let .Some(mode) = lid_mode(input) else { return .Err("$key must be off, ac or battery") }
+                config.lid_mode = mode
+            }
+            "low_battery_percent" => {
+                let .Some(pct) = value.as_i64() else { return .Err("$key must be an integer from 0 to 99") }
+                if pct < 0 || pct > 99 { return .Err("$key must be between 0 and 99") }
+                config.low_battery_percent = pct.to_i32()
+            }
+            "allow_display_sleep" | "ignore_battery_on_ac" | "sounds" | "show_bar_timer" => {
+                let .Bool(enabled) = value else { return .Err("$key must be a boolean") }
+                match key {
+                    "allow_display_sleep" => config.allow_display_sleep = enabled
+                    "ignore_battery_on_ac" => config.ignore_battery_on_ac = enabled
+                    "sounds" => config.sounds = enabled
+                    _ => config.show_bar_timer = enabled
+                }
+            }
+            _ => return .Err("unknown config key '$key'")
+        }
+    }
+    .Ok(config)
+}
+
+pub service ConfigStore {
+    fn load_config() -> Result<Config, str>;
+}
+
+fn config_path(explicit: str) -> Option<str> needs { std.sys.Env } {
+    if !explicit.is_empty() { return .Some(explicit.clone()) }
+    if std.sys.Env.var("OKIRO_CONFIG") is .Some(path) && !path.is_empty() { return .Some(path.clone()) }
+    let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+    if home.is_empty() { return .None }
+    .Some(std.path.join(home, ".config/okiro/config.json"))
+}
+
+pub layer ConfigStore.Disk(move path: str): ConfigStore needs { std.sys.Fs } {
+    fn load_config() -> Result<Config, str> {
+        try {
+            parse_config(std.sys.Fs.read_text(path)?)
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => .Ok(Config {})
+            std.sys.IoError { .. } => .Err("cannot read config at $path")
+            std.Malformed { at } => .Err("invalid UTF-8 in $path at byte $at")
+        }
+    }
+}

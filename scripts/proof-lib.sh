@@ -5,7 +5,7 @@ cd "$ROOT"
 BIN=$ROOT/bin/okiro
 mkdir -p .blood
 TMP=$(mktemp -d .blood/proof.XXXXXX)
-export OKIRO_STATE_DIR="$ROOT/$TMP/state" OKIRO_SOCKET="$TMP/s"
+export OKIRO_CONFIG="$ROOT/$TMP/config.json" OKIRO_STATE_DIR="$ROOT/$TMP/state" OKIRO_SOCKET="$TMP/s"
 export OKIRO_DRY_PMSET=1 OKIRO_NO_SOUND=1 BAR_NAME=okiro-test-nonexistent
 PID=
 SECOND=
@@ -54,7 +54,32 @@ stop_daemon() {
     PID=
     [ ! -e "$OKIRO_SOCKET" ]
     if kill -0 "$old" 2>/dev/null; then echo "daemon $old still running" >&2; exit 1; fi
-    jq -e '.prefs and .stats' "$OKIRO_STATE_DIR/state.json" >/dev/null
+}
+
+await_status() {
+    attempt=0
+    while [ "$attempt" -lt 80 ]; do
+        "$BIN" status --json >"$TMP/status"
+        if jq -e "$1" "$TMP/status" >/dev/null; then return; fi
+        sleep 0.05
+        attempt=$((attempt + 1))
+    done
+    status_matches "$1"
+}
+
+check_assertion() {
+    /usr/bin/pmset -g assertions >"$TMP/assertions"
+    awk -v pid="$1" -v kind="$2" -v want="${3:-present}" '
+        $1 == "pid" && ($2 == pid || index($2, pid "(") == 1) {
+            count++
+            if (index($0, kind) && index($0, "okiro keep-awake session")) found=1
+        }
+        END { exit (kind == "none" ? count != 0 : (want == "present") != (found == 1)) }
+    ' "$TMP/assertions" || {
+        echo "unexpected assertions for pid $1, expected $2 ${3:-present}" >&2
+        grep -F "$1(" "$TMP/assertions" >&2 || :
+        exit 1
+    }
 }
 
 status_matches() {

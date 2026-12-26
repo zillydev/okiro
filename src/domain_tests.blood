@@ -14,34 +14,34 @@ test "quick toggle uses the logical clock and records only completed time" {
 test "defaults match the keep-awake policy" {
     let s = DomainState {}
     assert s.session == .Idle && !s.helper_available
-    assert s.prefs.allow_display_sleep && s.prefs.lid_mode == .Off
-    assert s.prefs.end_on_low_battery && s.prefs.low_battery_threshold == 10 && s.prefs.ignore_battery_on_ac
-    assert s.prefs.sounds_enabled && !s.prefs.show_bar_timer
-    let (active, _) = step(move s, .StartIndefinite)
+    assert s.config.allow_display_sleep && s.config.lid_mode == .Battery
+    assert s.config.default_duration == .Indefinite && s.config.low_battery_percent == 10 && s.config.ignore_battery_on_ac
+    assert s.config.sounds && !s.config.show_bar_timer
+    let (active, _) = step(move s, .Start { duration: .Indefinite, overrides: SessionOverrides {} })
     assert derive_power_policy(active) == PowerPolicy {
-        prevent_idle_system: true, prevent_idle_display: false, prevent_system_sleep: false, want_disable_sleep: false
+        prevent_idle_system: true, prevent_idle_display: false, prevent_system_sleep: true, want_disable_sleep: false
     }
 }
 
 test "switching and extending preserve the original start and elapsed time" {
-    let (start, _) = step(DomainState { now_secs: 512 }, .StartTimed(30))
+    let (start, _) = step(DomainState { now_secs: 512 }, .Start { duration: .Timed(30), overrides: SessionOverrides {} })
     let (running, _) = step(move start, .Tick(20))
     let (extended, cue) = step(move running, .Extend(31))
     assert cue.sound == .Extend && !cue.persist_needed
     assert extended.session == .ActiveTimed { started_at: 512, elapsed_secs: 20, remaining_secs: 41 }
-    let (indefinite, _) = step(move extended, .SwitchIndefinite)
+    let (indefinite, _) = step(move extended, .SwitchIndefinite(SessionOverrides {}))
     assert indefinite.session == .ActiveIndefinite { started_at: 512, elapsed_secs: 20 }
     let (later, _) = step(move indefinite, .Tick(100))
     let (ended, _) = step(move later, .End)
     assert ended.stats.session_durations == [120u64]
 }
 
-test "muting suppresses all cues and idempotent preferences avoid writes" {
-    let (muted, change) = step(DomainState {}, .SetSoundsEnabled(false))
-    assert change.persist_needed
-    let (same, unchanged) = step(move muted, .SetSoundsEnabled(false))
+test "muting suppresses all cues and reloads avoid writes" {
+    let (muted, change) = step(DomainState {}, .ReloadConfig(Config { sounds: false }))
+    assert !change.persist_needed
+    let (same, unchanged) = step(move muted, .ReloadConfig(Config { sounds: false }))
     assert !unchanged.persist_needed
-    let (running, start) = step(move same, .StartTimed(3))
+    let (running, start) = step(move same, .Start { duration: .Timed(3), overrides: SessionOverrides {} })
     let (extended, extra) = step(move running, .Extend(1))
     let (ended, end) = step(move extended, .Tick(7))
     assert start.sound == .None && extra.sound == .None && end.sound == .None
@@ -49,47 +49,45 @@ test "muting suppresses all cues and idempotent preferences avoid writes" {
 }
 
 test "active sessions ignore new starts, zero and overflowing extensions" {
-    let (idle, skipped) = step(DomainState {}, .StartTimed(0))
+    let (idle, skipped) = step(DomainState {}, .Start { duration: .Timed(0), overrides: SessionOverrides {} })
     assert idle.session == .Idle && skipped == Effects {}
-    let (running, _) = step(move idle, .StartTimed(MAX_SECS))
+    let (running, _) = step(move idle, .Start { duration: .Timed(MAX_SECS), overrides: SessionOverrides {} })
     let (current, _) = step(move running, .Tick(1))
-    for action in [Action.Extend(0), .Extend(1), .StartIndefinite, .StartTimed(10), .Tick(0)] {
+    for action in [Action.Extend(0), .Extend(1), .Start { duration: .Indefinite, overrides: SessionOverrides {} }, .Start { duration: .Timed(10), overrides: SessionOverrides {} }, .Tick(0)] {
         let (next, effects) = step(current.clone(), action)
         assert next == current && effects == Effects {}
     }
     let (expired, end) = step(move current, .Tick(MAX_SECS))
     assert expired.stats.total_run_time_secs == MAX_SECS && end.sound == .End
-    let (another, _) = step(move expired, .StartTimed(1))
+    let (another, _) = step(move expired, .Start { duration: .Timed(1), overrides: SessionOverrides {} })
     let (full, effects) = step(move another, .Tick(1))
     assert full.session == .Idle && effects.stats_overflow && full.stats.total_run_time_secs == MAX_SECS
     assert full.stats.session_durations == [MAX_SECS, 1]
 }
 
-test "threshold presets cycle and reject out-of-range values" {
-    let s = DomainState {}
-    for pct in [15i32, 20i32, 25i32, 5i32, 10i32] {
-        let (next, change) = step(move s, .CycleLowBatteryThreshold)
-        assert next.prefs.low_battery_threshold == pct && change.persist_needed
-        s = next
-    }
-    for pct in [-5i32, 0i32, 6i32, 26i32, 30i32, 100i32] {
-        let (next, change) = step(s.clone(), .SetLowBatteryThreshold(pct))
-        assert next == s && !change.persist_needed
-    }
-}
-
-test "guard enforces the strict boundary for every preset and power source" {
-    for threshold in [5i32, 10i32, 15i32, 20i32, 25i32] {
+test "guard enforces the strict boundary for every threshold and power source" {
+    for threshold in 0i32..=99i32 {
         for percent in 0i32..=100i32 {
             for on_ac in [false, true] {
                 for ignore in [false, true] {
                     let battery = BatterySnapshot { has_battery: true, percent, on_ac }
-                    let prefs = Prefs { low_battery_threshold: threshold, ignore_battery_on_ac: ignore }
-                    let (next, effects) = step(DomainState { prefs, battery }, .QuickToggle)
+                    let config = Config { low_battery_percent: threshold, ignore_battery_on_ac: ignore }
+                    let (next, effects) = step(DomainState { config, battery }, .QuickToggle)
                     let allowed = percent >= threshold || (on_ac && ignore)
                     assert next.session.active() == allowed
                     assert (effects.sound == .Start) == allowed
                     assert next.stats == Stats {}
+                    let initial = DomainState {
+                        battery
+                        config: Config { low_battery_percent: 0 }
+                        session: .ActiveIndefinite { started_at: 1, elapsed_secs: 7 }
+                        now_secs: 8
+                    }
+                    let (after, reload) = step(move initial, .ReloadConfig(config))
+                    assert after.session.active() == allowed && reload.sound == .None
+                    assert reload.persist_needed == !allowed
+                    if allowed { assert after.stats == Stats {} }
+                    else { assert after.stats.session_durations == [7u64] }
                 }
             }
         }
@@ -97,8 +95,8 @@ test "guard enforces the strict boundary for every preset and power source" {
 }
 
 test "battery loss silently releases every request and repeated end is harmless" {
-    let prefs = Prefs { lid_mode: .Battery, allow_display_sleep: false }
-    let (active, _) = step(DomainState { prefs, helper_available: true }, .StartIndefinite)
+    let config = Config { lid_mode: .Battery, allow_display_sleep: false }
+    let (active, _) = step(DomainState { config, helper_available: true }, .Start { duration: .Indefinite, overrides: SessionOverrides {} })
     let (running, _) = step(move active, .Tick(127))
     assert derive_power_policy(running).want_disable_sleep
     let low = BatterySnapshot { has_battery: true, percent: 9 }
@@ -112,52 +110,36 @@ test "battery loss silently releases every request and repeated end is harmless"
     assert recovered.stats == Stats { session_count: 1, total_run_time_secs: 127, session_durations: [127] }
 }
 
-test "live policy changes reevaluate the battery guard without a poll" {
-    let low = BatterySnapshot { has_battery: true, percent: 9, on_ac: true }
-    let (plugged, _) = step(DomainState { battery: low }, .StartTimed(90))
-    assert plugged.session.active()
-    let (ended, silent) = step(move plugged, .SetIgnoreBatteryOnAc(false))
-    assert ended.session == .Idle && silent.sound == .None
-    let (disabled, _) = step(move ended, .SetLowBatteryEnabled(false))
-    let (running, _) = step(move disabled, .StartIndefinite)
-    assert running.session.active()
-    let (stopped, _) = step(running.clone(), .SetLowBatteryEnabled(true))
-    assert stopped.session == .Idle
-    let (lower, _) = step(move running, .SetLowBatteryThreshold(5))
-    let (safe, _) = step(move lower, .SetLowBatteryEnabled(true))
-    assert safe.session.active()
-    let (cut, _) = step(move safe, .CycleLowBatteryThreshold)
-    assert cut.session == .Idle
+test "reload checks AC and threshold immediately, disabled cutoff allows a depleted battery" {
+    let low = BatterySnapshot { has_battery: true, percent: 0, on_ac: true }
+    let (plugged, _) = step(DomainState { battery: low }, .Start { duration: .Timed(90), overrides: SessionOverrides {} })
+    let (running, _) = step(move plugged, .Tick(7))
+    let config = Config { ignore_battery_on_ac: false, low_battery_percent: 0 }
+    let (safe, unchanged) = step(move running, .ReloadConfig(config))
+    assert safe.session.active() && unchanged == Effects {}
+    config.low_battery_percent = 1
+    let (ended, silent) = step(move safe, .ReloadConfig(config))
+    assert ended.session == .Idle && silent.sound == .None && silent.persist_needed
+    assert ended.stats.session_durations == [7u64]
+    let (blocked, effects) = step(move ended, .QuickToggle)
+    assert blocked.session == .Idle && effects == Effects {}
 }
 
-test "bar replays every named row, timer, fallback and status" {
-    let idle = project_bar(DomainState {}, false)
-    assert idle.name == "okiro" && idle.popup == "popup.okiro" && !idle.popup_open
-    assert idle.icon_color == SUBTEXT && idle.label == "" && idle.rows[0].label == "Inactive"
-    let names = ["header", "status_meta", "act.indefinite", "act.15m", "act.30m", "act.1h",
-        "act.2h", "act.3h", "act.5h", "act.custom", "act.end", "act.ext30m", "act.ext1h",
-        "act.ext2h", "act.to_indef", "act.display", "sep.settings", "opt.display", "opt.lid",
-        "opt.lowbat", "opt.lowbat_pct", "opt.sounds", "opt.bartimer", "footer"]
-    assert idle.rows.len() == names.len()
-    for i in 0u64..names.len() { assert idle.rows[i].name == "okiro.${names[i]}" }
-    let (running, _) = step(DomainState {}, .StartTimed(9660))
-    assert project_bar(running, false).label == ""
-    let (timer, _) = step(move running, .SetShowBarTimer(true))
-    let (lid, _) = step(move timer, .SetLidMode(.Battery))
-    let (charged, _) = step(move lid, .BatteryUpdate(BatterySnapshot { has_battery: true, percent: 70 }))
-    let timed = project_bar(charged, true)
-    assert timed.icon_color == YELLOW && timed.label == "2h 41m"
-    assert timed.rows[0].label == "Awake · 2h 41m left"
-    assert timed.rows[1].label == "Display sleep Allowed · Lid AC only (set up battery helper) · Battery 70%"
-    let (ready, _) = step(move charged, .SetHelperAvailable(true))
-    let (switched, _) = step(move ready, .SwitchIndefinite)
-    let (later, _) = step(move switched, .Tick(5097))
-    let bar = project_bar(later, true)
-    assert bar.icon_color == PEACH && bar.label == "1h 24m"
-    assert bar.rows[0].label == "Awake · Indefinitely · 1h 24m"
-    assert !bar.rows[1].label.contains("helper")
-    let (done, _) = step(move later, .End)
-    assert project_bar(done, true).rows[23].label == "1 session · 1.4h total"
+test "bar timer follows remaining time or elapsed time and clears at idle" {
+    let idle = project_bar(DomainState {})
+    assert idle == BarViewModel { icon: "󰒲", icon_color: SUBTEXT, label: "" }
+    let config = Config { default_duration: .Timed(9660) }
+    let (running, _) = step(DomainState { config }, .QuickToggle)
+    assert project_bar(running).label == ""
+    config.show_bar_timer = true
+    config.default_duration = .Indefinite
+    let (timer, _) = step(move running, .ReloadConfig(config))
+    assert project_bar(timer) == BarViewModel { icon: "󰅶", icon_color: YELLOW, label: "2h 41m" }
+    let (done, _) = step(move timer, .QuickToggle)
+    assert project_bar(done) == idle
+    let (started, _) = step(move done, .QuickToggle)
+    let (later, _) = step(move started, .Tick(5097))
+    assert project_bar(later) == BarViewModel { icon: "󰅶", icon_color: YELLOW, label: "1h 24m" }
 }
 
 test "proof multiple sessions append exact durations once and reset clears history" {
@@ -168,7 +150,7 @@ test "proof multiple sessions append exact durations once and reset clears histo
         for _ in 0u64..12u64 {
             let limit = t.uint_span(1u64, 10000u64)
             let dt = t.uint_span(0u64, 20000u64)
-            let (run, _) = step(move s, .StartTimed(limit))
+            let (run, _) = step(move s, .Start { duration: .Timed(limit), overrides: SessionOverrides {} })
             let (ticked, _) = step(move run, .Tick(dt))
             let (ended, _) = step(move ticked, .End)
             let (again, _) = step(move ended, .Shutdown)

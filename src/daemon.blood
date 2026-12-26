@@ -1,15 +1,23 @@
 namespace okiro
 
 priv fn request(mut c: Controller, data: [u8]) -> Reply
-    needs { PowerAssertions, SystemSleepControl, StateStore, SoundPlayer, BarSink } {
+    needs { LocalIpc, std.sys.Stdio, ConfigStore, PowerAssertions, SystemSleepControl, StatsStore, SoundPlayer, BarSink } {
     let text = std.bytes.to_str(data) ?? ""
     let decoded = try std.json.decode<Vec<str>>(text)
     let .Ok(args) = move decoded else { return rejected("invalid request, expected a JSON argument array") }
-    execute(mut c, args)
+    let reload = args.len() == 1 && args[0] == "reload"
+    if reload { LocalIpc.sync_config() }
+    let reply = execute(mut c, args)
+    if reload { report_config_error(c) }
+    reply
+}
+
+priv fn report_config_error(c: Controller) needs { std.sys.Stdio } {
+    if c.config_error is .Some(error) { std.sys.Stdio.eprintln("okiro: $error") }
 }
 
 priv fn advance(mut c: Controller, mut anchor: u64, now: u64)
-    needs { PowerAssertions, SystemSleepControl, StateStore, SoundPlayer, BarSink } {
+    needs { PowerAssertions, SystemSleepControl, StatsStore, SoundPlayer, BarSink } {
     if now <= anchor { return }
     let elapsed = (now - anchor) / 1000000000
     if elapsed == 0 { return }
@@ -21,20 +29,21 @@ priv fn advance(mut c: Controller, mut anchor: u64, now: u64)
     }
 }
 
-fn run_daemon(socket: str) -> Reply
-    needs { LocalIpc, PowerAssertions, BatteryMonitor, SystemSleepControl, StateStore, SoundPlayer, BarSink } {
-    let opened = LocalIpc.open_server(socket)
+fn run_daemon(socket: str, config: str) -> Reply
+    needs { LocalIpc, std.sys.Stdio, ConfigStore, PowerAssertions, BatteryMonitor, SystemSleepControl, StatsStore, SoundPlayer, BarSink } {
+    let opened = LocalIpc.open_server(socket, config)
     if opened != 0 {
         return match opened {
             -1 => rejected("socket path must be 1 to 103 bytes")
             -2 => rejected("daemon already listening at $socket")
             -3 => rejected("unsafe or inaccessible socket path $socket")
+            -5 => rejected("invalid or oversized config path")
             _ => rejected("cannot bind $socket or initialize kqueue")
         }
     }
     defer LocalIpc.close_server()
     let c = Controller.startup()
-    c.external_popup = true
+    report_config_error(c)
     let anchor = LocalIpc.now_ns()
     c.state.now_secs = anchor / 1000000000
     let buf = Vec.zeroed_u8(REQUEST_LIMIT)
@@ -49,6 +58,9 @@ fn run_daemon(socket: str) -> Reply
         if event == -2 { break }
         if event == -3 {
             c.poll_power()
+        } else if event == -4 {
+            c.reload_config()
+            report_config_error(c)
         } else if event > 0 {
             let was_idle = !c.state.session.active()
             let response = request(mut c, buf.view_of()[0..event.to_u64()])

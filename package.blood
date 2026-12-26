@@ -12,7 +12,7 @@ Package {
             "CFURLCreateFromFileSystemRepresentation",
             "AudioServicesCreateSystemSoundID", "AudioServicesPlaySystemSound", "AudioServicesDisposeSystemSoundID",
             "okiro_bar_send", "geteuid", "okiro_exchange", "okiro_now_ns",
-            "okiro_open_server", "okiro_next_event", "okiro_reply", "okiro_arm_tick", "okiro_close_server",
+            "okiro_open_server", "okiro_sync_config", "okiro_next_event", "okiro_reply", "okiro_arm_tick", "okiro_close_server",
         ]
         macos: Link {
             c_sources: ["native/sketchybar_mach.c", "native/ipc.c"]

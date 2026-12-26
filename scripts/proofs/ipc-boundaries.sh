@@ -41,40 +41,9 @@ with connect() as peer:
     peer.sendall(struct.pack("!I", 10) + b'["status"]')
 PY
 status_matches '.state == "idle"'
-OSASCRIPT=/usr/bin/false scripts/custom_duration_prompt.sh
-OSASCRIPT=/usr/bin/true scripts/custom_duration_prompt.sh
-status_matches '.state == "idle"'
-cat >"$TMP/prompt" <<'EOF'
-#!/bin/sh
-printf '%s\n' "$PROMPT_RESPONSE"
-EOF
-chmod +x "$TMP/prompt"
-
-run_prompt() {
-    PROMPT_RESPONSE="$1" OSASCRIPT="$TMP/prompt" OKIRO_BIN="$BIN" scripts/custom_duration_prompt.sh
-}
-
-run_prompt '   '
-status_matches '.state == "idle"'
-run_prompt '1h 30m'
-status_matches '.state == "active_timed" and .remaining_secs + .elapsed_secs == 5400'
-"$BIN" end
-run_prompt '  30m  '
-status_matches '.state == "active_timed" and .remaining_secs + .elapsed_secs == 1800'
-"$BIN" end
-status_matches '.state == "idle" and .prefs.allow_display_sleep == true'
-for input in '--keep-display' '  --keep-display  '; do
-    if run_prompt "$input" 2>"$TMP/prompt-error"; then
-        echo "prompt accepted an option as a duration" >&2
-        exit 1
-    fi
-    grep -Fxq "okiro: invalid duration '--keep-display'" "$TMP/prompt-error"
-    status_matches '.state == "idle" and .prefs.allow_display_sleep == true'
-done
-run_prompt indefinite
-status_matches '.state == "active_indefinite"'
-"$BIN" end
-run_prompt '1h30m'
+echo '{"default_duration":"1h30m","low_battery_percent":0}' >"$OKIRO_CONFIG"
+"$BIN" reload
+"$BIN" toggle
 status_matches '.state == "active_timed" and .remaining_secs + .elapsed_secs == 5400'
 stop_daemon INT
-echo "ipc-boundaries passed (path safety, stale recovery, bounded frames, prompt and SIGINT cleanup)"
+echo "ipc-boundaries passed (path safety, stale recovery, bounded frames and SIGINT cleanup)"

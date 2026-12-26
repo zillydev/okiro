@@ -28,13 +28,14 @@ pub fn main() -> u8 {
             std.sys.Env.var("OKIRO_SOCKET") ?? "/tmp/okiro-${LocalIpc.uid()}.sock"
         } else { options.socket }
         if args.len() == 1 && args[0] == "daemon" {
+            let .Some(config) = config_path(options.config) else { return finish_cli(rejected("cannot resolve config path")) }
             provide { CoreFoundation, DarwinPower, SystemAudio, SketchyBarMach,
                 PowerAssertions.IOKit, BatteryMonitor.IOKit, SystemSleepControl.Mac,
-                StateStore.Disk(options.directory), SoundPlayer.Mac, BarSink.Mach } {
-                return finish_cli(run_daemon(path))
+                ConfigStore.Disk(config.clone()), StatsStore.Disk(options.directory), SoundPlayer.Mac, BarSink.Mach } {
+                return finish_cli(run_daemon(path, config))
             }
         }
-        if parse_command(args, Prefs {}) is .Invalid(message) { return finish_cli(rejected(message.clone())) }
+        if parse_command(args) is .Invalid(message) { return finish_cli(rejected(message.clone())) }
         finish_cli(exchange(path, args))
     }
 }
