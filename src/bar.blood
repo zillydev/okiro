@@ -15,12 +15,16 @@ priv fn color_hex(color: u32) -> str {
 }
 
 pub fn encode_bar_args(view_model: BarViewModel) -> Vec<str> {
+    bar_updates(view_model, true)
+}
+
+fn bar_updates(view_model: BarViewModel, manage_popup: bool) -> Vec<str> {
     let args = [
         "--set", view_model.name.clone(),
         "icon=${view_model.icon}", "icon.color=${color_hex(view_model.icon_color)}",
         "label=${view_model.label}", "label.drawing=${drawing(!view_model.label.is_empty())}",
-        "popup.drawing=${drawing(view_model.popup_open)}",
     ]
+    if manage_popup { args.push("popup.drawing=${drawing(view_model.popup_open)}") }
     for row in view_model.rows {
         args.push("--set")
         args.push(row.name.clone())

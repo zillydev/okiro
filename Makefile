@@ -1,23 +1,36 @@
 export PATH := $(HOME)/.blood/bin:$(PATH)
-export OKIRO_STATE_DIR := $(CURDIR)/.blood/state
-export OKIRO_SOCKET := $(CURDIR)/.blood/okiro.sock
+BLOOD := $(HOME)/.blood/bin/blood
 export BAR_NAME := okiro-test-nonexistent
 export OKIRO_DRY_PMSET := 1
 export OKIRO_NO_SOUND := 1
 
-.PHONY: lint test build proofs
+.PHONY: lint test build proofs clean
 
 lint:
-	blood check
-	blood lint src/*.blood
-	sh -n scripts/install-pmset-helper.sh
-	clang -Wall -Wextra -Werror -fsyntax-only native/sketchybar_mach.c
+	$(BLOOD) check
+	$(BLOOD) lint src/*.blood
+	@set -e; for file in scripts/*.sh scripts/proofs/*.sh; do sh -n "$$file"; done
+	@if command -v shellcheck >/dev/null; then shellcheck -s sh scripts/*.sh scripts/proofs/*.sh; fi
+	clang -Wall -Wextra -Werror -fsyntax-only native/*.c
+	plutil -lint launchd/*.plist.in
+
+define run_tests
+	@set -eu; mkdir -p .blood; tmp=$$(mktemp -d .blood/tests.XXXXXX); \
+	trap 'rm -rf "$$tmp"' EXIT; trap 'exit 1' HUP INT TERM; \
+	OKIRO_STATE_DIR="$$PWD/$$tmp/state" OKIRO_SOCKET="$$tmp/s" $(BLOOD) test $(1)
+endef
 
 test: lint
-	blood test
+	$(call run_tests,)
 
 build:
-	blood build -o okiro
+	@mkdir -p bin
+	$(BLOOD) build --release -o bin/okiro
 
-proofs:
-	blood test -k "proof"
+proofs: build
+	$(call run_tests,-k proof)
+	@set -e; for file in scripts/proofs/*.sh; do "$$file"; done
+
+clean:
+	rm -rf bin .blood
+	rm -f ./okiro

@@ -1,0 +1,43 @@
+namespace okiro
+
+const REQUEST_LIMIT: u64 = 4096
+const REPLY_LIMIT: u64 = 1048576
+
+pub extern service LocalIpc {
+    fn uid() -> u32 = "geteuid";
+    fn exchange(path: [u8], request: [u8], mut response: [u8]) -> i32 = "okiro_exchange";
+    fn open_server(path: [u8]) -> i32 = "okiro_open_server";
+    fn next_event(mut request: [u8]) -> i32 = "okiro_next_event";
+    fn reply(response: [u8]) = "okiro_reply";
+    fn arm_tick() -> i32 = "okiro_arm_tick";
+    fn close_server() = "okiro_close_server";
+}
+
+@derive(std.Json)
+struct Reply {
+    ok: bool = true
+    output: str = ""
+}
+
+fn rejected(move message: str) -> Reply { Reply { ok: false, output: message } }
+
+fn exchange(path: str, args: Vec<str>) -> Reply needs { LocalIpc } {
+    let request = std.json.encode(args)
+    if request.len() > REQUEST_LIMIT { return rejected("request exceeds 4096 bytes") }
+    let bytes = Vec.zeroed_u8(REPLY_LIMIT)
+    let n = LocalIpc.exchange(path, request, mut bytes.slice_mut(0, REPLY_LIMIT))
+    if n == -2 { return rejected("socket path must be 1 to 103 bytes") }
+    if n == -1 { return rejected("cannot reach okiro daemon at $path") }
+    if n <= 0 { return rejected("daemon timed out or closed the connection") }
+    let text = std.bytes.to_str(bytes.view_of()[0..n.to_u64()]) ?? ""
+    std.json.decode<Reply>(text) ?? rejected("invalid daemon response")
+}
+
+fn send_reply(response: Reply) needs { LocalIpc } {
+    let encoded = std.json.encode(response)
+    if encoded.len() > REPLY_LIMIT {
+        LocalIpc.reply(std.json.encode(rejected("response exceeds 1 MiB")))
+    } else {
+        LocalIpc.reply(encoded)
+    }
+}

@@ -1,0 +1,68 @@
+namespace okiro
+
+priv fn request(mut c: Controller, data: [u8]) -> Reply
+    needs { PowerAssertions, SystemSleepControl, StateStore, SoundPlayer, BarSink } {
+    let text = std.bytes.to_str(data) ?? ""
+    let decoded = try std.json.decode<Vec<str>>(text)
+    let .Ok(args) = move decoded else { return rejected("invalid request, expected a JSON argument array") }
+    execute(mut c, args)
+}
+
+priv fn advance(mut c: Controller, mut anchor: u64, now: u64)
+    needs { PowerAssertions, SystemSleepControl, StateStore, SoundPlayer, BarSink } {
+    if now <= anchor { return }
+    let elapsed = (now - anchor) / 1000000000
+    if elapsed == 0 { return }
+    anchor = anchor + elapsed * 1000000000
+    if c.state.session.active() || !c.power_ok || c.persist_pending {
+        c.dispatch(.Tick(elapsed))
+    } else {
+        c.state.now_secs = c.state.now_secs + elapsed
+    }
+}
+
+fn run_daemon(socket: str) -> Reply
+    needs { LocalIpc, std.sys.Clock, PowerAssertions, BatteryMonitor, SystemSleepControl, StateStore, SoundPlayer, BarSink } {
+    let opened = LocalIpc.open_server(socket)
+    if opened != 0 {
+        return match opened {
+            -1 => rejected("socket path must be 1 to 103 bytes")
+            -2 => rejected("daemon already listening at $socket")
+            -3 => rejected("unsafe or inaccessible socket path $socket")
+            _ => rejected("cannot bind $socket or initialize kqueue")
+        }
+    }
+    defer LocalIpc.close_server()
+    let c = Controller.startup()
+    c.external_popup = true
+    let anchor = std.sys.Clock.now()
+    c.state.now_secs = anchor / 1000000000
+    let buf = Vec.zeroed_u8(REQUEST_LIMIT)
+    let clean_exit = false
+    while true {
+        let event = LocalIpc.next_event(mut buf.slice_mut(0, REQUEST_LIMIT))
+        advance(mut c, mut anchor, std.sys.Clock.now())
+        if event == -1 {
+            clean_exit = true
+            break
+        }
+        if event == -2 { break }
+        if event == -3 {
+            c.dispatch(.BatteryUpdate(BatteryMonitor.snapshot()))
+        } else if event > 0 {
+            let was_idle = !c.state.session.active()
+            let response = request(mut c, buf.view_of()[0..event.to_u64()])
+            if was_idle && c.state.session.active() {
+                anchor = std.sys.Clock.now()
+                if LocalIpc.arm_tick() != 0 {
+                    send_reply(rejected("cannot arm session timer"))
+                    break
+                }
+            }
+            send_reply(response)
+        }
+    }
+    if !c.shutdown() { return rejected("could not restore sleep, release assertions or save state") }
+    if !clean_exit { return rejected("kqueue event loop failed") }
+    Reply {}
+}

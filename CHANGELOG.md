@@ -2,5 +2,7 @@
 
 ## Unreleased
 
-- The headless self-check exercises a 15-minute session through the in-memory controller without changing macOS power settings.
-- The optional user-run helper installer supports checking, installing and removing permission to change closed-display sleep on battery.
+- Start, extend and end keep-awake sessions from the terminal. Timed sessions expire automatically, and low battery can end a session silently.
+- Adjust display sleep, lid mode, battery preferences, sounds and the bar timer during a session. Inspect status as text or JSON and review or reset saved history.
+- Refresh SketchyBar items, quick-toggle by right click and enter custom durations through the optional prompt.
+- The launchd template supports login startup. The optional user-run helper installer supports checking, installing and removing permission to change closed-display sleep on battery.

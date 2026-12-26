@@ -1,0 +1,97 @@
+namespace okiro
+
+test "client validates globals, subcommands and malformed start options before connecting" {
+    let args: Vec<str> = ["--state-dir", "/test folder", "start", "--socket", "s", "1h", "--lid", "ac"]
+    let .Ok(inv) = invocation(args) else { assert false; return }
+    assert inv.directory == "/test folder" && inv.socket == "s" && inv.args == ["start", "1h", "--lid", "ac"]
+    assert invocation(["--socket"]).is_err() && invocation(["--state-dir", ""]).is_err()
+    let prefs = Prefs {}
+    let invalid: Vec<Vec<str>> = [["start", "0m"], ["start", "1h", "--lid"], ["start", "--lid", "cycle"],
+        ["start", "--keep-display", "--keep-display"], ["start", "1m", "1h"],
+        ["extend", "inf"], ["bar-click", "other"], ["set", "bar-timer", "yes"],
+        ["set", "display-sleep", "on"], ["set", "lid", "always"], ["stats", "extra"],
+        ["set", "low-battery-threshold", "12"], ["set", "unknown", "toggle"]]
+    for bad in invalid {
+        assert parse_command(bad, prefs) is .Invalid(_)
+    }
+}
+
+test "boolean preference aliases and toggles use the latest daemon state" {
+    provide { InMemory } {
+        let c = Controller.startup()
+        for key in ["sounds", "low-battery", "ignore-battery-on-ac", "bar-timer"] {
+            for value in ["true", "off", "on", "false", "toggle"] {
+                assert execute(mut c, ["set", key.clone(), value.clone()]).ok
+                let prefs = c.state.prefs
+                let actual = match key {
+                    "sounds" => prefs.sounds_enabled
+                    "low-battery" => prefs.end_on_low_battery
+                    "ignore-battery-on-ac" => prefs.ignore_battery_on_ac
+                    _ => prefs.show_bar_timer
+                }
+                assert actual == (value == "true" || value == "on" || value == "toggle")
+            }
+        }
+        for pct in [5i32, 10i32, 15i32, 20i32, 25i32] {
+            assert execute(mut c, ["set", "low-battery-threshold", "$pct"]).ok
+            assert c.state.prefs.low_battery_threshold == pct
+        }
+        for value in ["false", "true", "prevent", "allow", "toggle"] {
+            assert execute(mut c, ["set", "display-sleep", value.clone()]).ok
+            assert c.state.prefs.allow_display_sleep == (value == "true" || value == "allow")
+        }
+        assert c.shutdown()
+    }
+}
+
+test "invalid requests and overflowing extensions leave the active session intact" {
+    provide { InMemory } {
+        let c = Controller.startup()
+        assert execute(mut c, ["start", "18446744073709551615s"]).ok
+        let before = c.state.clone()
+        assert !execute(mut c, ["extend", "1s"]).ok
+        assert !execute(mut c, ["start", "1h", "--keep-display", "--lid", "battery"]).ok
+        assert !execute(mut c, ["start", "--keep-display", "--lid", "bad"]).ok
+        assert c.state == before
+        assert execute(mut c, ["start"]).ok
+        assert c.state.session is .ActiveIndefinite { .. }
+        assert c.shutdown()
+    }
+}
+
+test "monotonic tick preserves the fractional remainder and catches up after a delay" {
+    provide { InMemory } {
+        let c = Controller.startup()
+        let origin = 400000000u64
+        let anchor = origin
+        assert execute(mut c, ["start", "5s"]).ok
+        advance(mut c, mut anchor, origin + 999999999)
+        assert c.state.session.elapsed() == 0
+        advance(mut c, mut anchor, origin + 2800000000)
+        assert c.state.session.elapsed() == 2 && anchor == origin + 2000000000
+        advance(mut c, mut anchor, origin + 3100000000)
+        assert c.state.session.elapsed() == 3
+        advance(mut c, mut anchor, origin + 9100000000)
+        assert c.state.session == .Idle && c.state.stats.session_durations == [5u64]
+        assert c.shutdown()
+    }
+}
+
+test "bar updates preserve SketchyBar popup visibility and replay all rows" {
+    provide { InMemory } {
+        let c = Controller.startup()
+        c.external_popup = true
+        let commands: Vec<Vec<str>> = [["bar-click", "left"], ["bar-click", "right"], ["bar-sync"]]
+        for cmd in commands {
+            let previous = SimulationControl.inspect().batches
+            assert execute(mut c, cmd).ok
+            let sim = SimulationControl.inspect()
+            assert sim.batches == previous + 1 && sim.batch.len() == 126
+            assert !sim.batch.contains("popup.drawing=off") && !sim.batch.contains("popup.drawing=on")
+            assert sim.batch.contains("okiro.footer") && sim.batch.contains("okiro.header")
+        }
+        assert c.state.session is .ActiveIndefinite { .. }
+        assert c.shutdown()
+        assert SimulationControl.inspect().batch.contains("popup.drawing=off")
+    }
+}

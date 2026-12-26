@@ -11,10 +11,11 @@ Package {
             "CFArrayGetCount", "CFArrayGetValueAtIndex", "CFDictionaryGetValue", "CFNumberGetValue",
             "CFURLCreateFromFileSystemRepresentation",
             "AudioServicesCreateSystemSoundID", "AudioServicesPlaySystemSound", "AudioServicesDisposeSystemSoundID",
-            "okiro_bar_send",
+            "okiro_bar_send", "geteuid", "okiro_exchange",
+            "okiro_open_server", "okiro_next_event", "okiro_reply", "okiro_arm_tick", "okiro_close_server",
         ]
         macos: Link {
-            c_sources: ["native/sketchybar_mach.c"]
+            c_sources: ["native/sketchybar_mach.c", "native/ipc.c"]
             frameworks: ["IOKit", "CoreFoundation", "AudioToolbox"]
         }
     }

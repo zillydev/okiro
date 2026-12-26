@@ -28,7 +28,7 @@ pub struct Stats {
     pub session_durations: Vec<u64> = []
 }
 
-@derive(Copy, Eq, Hash)
+@derive(Copy, Eq, Hash, std.Json)
 pub struct BatterySnapshot {
     pub has_battery: bool = false
     pub percent: i32 = 0
