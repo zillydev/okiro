@@ -62,7 +62,7 @@ A closed lid alone never arms the alarm. Starting closed and enabling warnings w
 
 ## Playback and diagnostics
 
-The audio worker generates one 48 kHz mono signed 16-bit PCM buffer. Each of three 130 ms pulses combines 2000 Hz and 2637 Hz at up to 92% of full scale, with 5 ms fades and 70 ms gaps. AudioQueue uses the default output. The worker owns allocation, playback, draining and disposal. Overlapping triggers coalesce. Cancellation signals the worker and waits for cleanup. The output callback holds no references to the worker state.
+The audio worker generates one 48 kHz mono signed 16-bit PCM buffer. Each of three 130 ms pulses combines 2000 Hz and 2637 Hz at up to 92% of full scale, with 5 ms fades and 70 ms gaps. AudioQueue uses the default output. The worker owns allocation, playback, draining and disposal. Overlapping triggers coalesce. The engine reconciles power before canceling playback. Cancellation signals the detached worker and waits up to one second. If an audio call stalls, the worker retains ownership of the queue and clears the busy flag after disposal. The output callback holds no references to the worker state.
 
 `OKIRO_NO_SOUND=1` skips queue creation. A nonempty `OKIRO_SOUND_LOG` records every trigger before the mute check. The [integration contract](../sketchybar-contract.md) defines the environment and JSON snapshot schema. A nonempty `OKIRO_STATUS_FILE` enables publication after startup, event processing and shutdown. The daemon compares serialized snapshots, publishes changes with same-directory atomic replacement and retries failed writes. A brief lock on the socket parent serializes stale-socket recovery through listen. The runtime directory needs only the socket.
 

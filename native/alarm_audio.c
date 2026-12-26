@@ -91,7 +91,7 @@ static void play_burst(void) {
         goto dispose;
 
     // A graceful stop drains the single queued buffer. Bound the wait if an output device disappears.
-    if (!AudioQueueStop(queue, false)) {
+    if (!wait_for_cancel(0) && !AudioQueueStop(queue, false)) {
         uint64_t deadline = monotonic_ms() + 2000;
         long delay = FRAMES * 1000 / RATE;
         while (!wait_for_cancel(delay) && monotonic_ms() < deadline) {
@@ -140,6 +140,14 @@ void okiro_alarm_cancel(void) {
     pthread_mutex_lock(&mutex);
     canceled = 1;
     pthread_cond_broadcast(&changed);
-    while (busy) pthread_cond_wait(&changed, &mutex);
+    // A stalled device must not hold up shutdown. Only the worker clears busy after disposal.
+    uint64_t deadline = monotonic_ms() + 1000;
+    while (busy) {
+        uint64_t now = monotonic_ms();
+        if (now >= deadline) break;
+        long remaining = (long)(deadline - now);
+        struct timespec delay = {remaining / 1000, (remaining % 1000) * 1000000};
+        if (pthread_cond_timedwait_relative_np(&changed, &mutex, &delay) != 0) break;
+    }
     pthread_mutex_unlock(&mutex);
 }

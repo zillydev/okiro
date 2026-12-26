@@ -89,12 +89,14 @@ test "engine releases sleep override on every exit" {
             verify_handles(c)
             c.dispatch(.Tick(2))
             c.dispatch(action)
+            assert !SimulationControl.inspect().power_held_at_cancel
             assert_clean()
         }
         c.dispatch(.ReloadConfig(Config {}))
         c.toggle()
         c.dispatch(.Tick(71))
         assert c.shutdown()
+        assert !SimulationControl.inspect().power_held_at_cancel
         assert c.shutdown()
         assert_clean()
         let sim = SimulationControl.inspect()

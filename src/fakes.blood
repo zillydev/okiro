@@ -19,6 +19,7 @@ pub struct Simulation {
     pub alarm_triggers: u64 = 0
     pub alarm_cancels: u64 = 0
     pub playing: bool = false
+    pub power_held_at_cancel: bool = false
     pub config_text: str = "{}"
     pub fail_config: bool = false
     pub batch: Vec<str> = []
@@ -91,6 +92,7 @@ pub layer InMemory: PowerAssertions, BatteryMonitor, SystemSleepControl, ConfigS
     fn cancel() {
         state.with_mutex { mut s =>
             s.alarm_cancels = s.alarm_cancels + 1
+            s.power_held_at_cancel = s.disabled || !s.active.is_empty()
             s.playing = false
         }
     }

@@ -85,10 +85,10 @@ pub fn Engine.dispatch(mut c: Engine, action: Action)
     let active = c.state.session.active()
     let (next, effects) = step(move c.state, action)
     c.state = next
-    if effects.cancel_alarm { AlarmPlayer.cancel() }
     if effects.trigger_alarm { AlarmPlayer.trigger() }
     if effects.clear_disable_sleep_orphan { c.disable_sleep_active = true }
     c.power_ok = reconcile_power(mut c)
+    if effects.cancel_alarm { AlarmPlayer.cancel() }
     if !c.bar_ok || active != c.state.session.active() || action is .StartupRecover(_) { c.refresh_bar() }
 }
 

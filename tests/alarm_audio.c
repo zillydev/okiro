@@ -12,6 +12,7 @@ static AudioQueueBuffer storage = {.mAudioDataBytesCapacity = sizeof(pcm), .mAud
 static AudioQueueRef fake = (AudioQueueRef)&storage;
 static AudioQueueOutputCallback returned;
 static atomic_int created, started, stopped, disposed, draining;
+static atomic_int block_start;
 static int allocation_error;
 
 static OSStatus create_queue(const AudioStreamBasicDescription *format, AudioQueueOutputCallback callback,
@@ -40,6 +41,8 @@ static OSStatus enqueue(AudioQueueRef queue, AudioQueueBufferRef buffer, UInt32 
 static OSStatus start_queue(AudioQueueRef queue, const AudioTimeStamp *time) {
     assert(queue == fake && !time);
     ++started;
+    // The watchdog lets a stuck cancellation fail the test without hanging the suite.
+    for (int i = 0; block_start && i < 3000; ++i) usleep(1000);
     return 0;
 }
 
@@ -96,6 +99,30 @@ static void check_pcm(void) {
     }
 }
 
+static void check_blocked_start(void) {
+    int starts = started, releases = disposed, stops = stopped;
+    block_start = 1;
+    start_burst();
+    wait_until(&started, starts + 1);
+    uint64_t begin = monotonic_ms();
+    okiro_alarm_cancel();
+    uint64_t elapsed = monotonic_ms() - begin;
+    printf("Cancellation during blocked queue startup took %llu ms\n", (unsigned long long)elapsed);
+    assert(elapsed >= 900 && elapsed < 1500 && disposed == releases);
+    pthread_mutex_lock(&mutex);
+    assert(busy && canceled);
+    pthread_mutex_unlock(&mutex);
+
+    start_burst();
+    block_start = 0;
+    wait_until(&disposed, releases + 1);
+    okiro_alarm_cancel();
+    pthread_mutex_lock(&mutex);
+    assert(!busy);
+    pthread_mutex_unlock(&mutex);
+    assert(started == starts + 1 && stopped == stops + 1 && created == disposed);
+}
+
 int main(void) {
     assert(getenv("OKIRO_NO_SOUND") && !strcmp(getenv("OKIRO_NO_SOUND"), "1"));
     okiro_alarm_trigger();
@@ -111,11 +138,12 @@ int main(void) {
     wait_until(&disposed, 2);
     okiro_alarm_cancel();
     assert(started == 2 && stopped == 1);
+    check_blocked_start();
     allocation_error = 1;
     start_burst();
-    wait_until(&disposed, 3);
+    wait_until(&disposed, 4);
     okiro_alarm_cancel();
-    assert(started == 2 && created == disposed);
+    assert(started == 3 && created == disposed);
     puts("Alarm PCM and simulated queue passed (mute, coalescing, cancellation, drain and allocation failure)");
     return 0;
 }
