@@ -93,10 +93,11 @@ pub fn Engine.dispatch(mut c: Engine, action: Action)
 }
 
 fn Engine.toggle(mut c: Engine)
-    needs { LidSensor, PowerAssertions, SystemSleepControl, AlarmPlayer, BarSink } {
+    needs { BatteryMonitor, LidSensor, PowerAssertions, SystemSleepControl, AlarmPlayer, BarSink } {
     if !c.state.session.active() {
         let closed = LidSensor.is_closed()
         if closed != c.state.lid_closed { c.dispatch(.LidUpdate(closed)) }
+        c.state.battery = BatteryMonitor.snapshot()
     }
     c.dispatch(.QuickToggle)
 }
@@ -111,9 +112,12 @@ fn Engine.tick(mut c: Engine, dt: u64)
 }
 
 pub fn Engine.reload_config(mut c: Engine)
-    needs { ConfigStore, PowerAssertions, SystemSleepControl, AlarmPlayer, BarSink } {
+    needs { ConfigStore, BatteryMonitor, PowerAssertions, SystemSleepControl, AlarmPlayer, BarSink } {
     match ConfigStore.load_config() {
-        .Ok(config) => c.dispatch(.ReloadConfig(config))
+        .Ok(config) => {
+            c.state.battery = BatteryMonitor.snapshot()
+            c.dispatch(.ReloadConfig(config))
+        }
         .Err(message) => c.config_error = .Some(message.clone())
     }
 }

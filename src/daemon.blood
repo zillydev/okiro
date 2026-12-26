@@ -1,7 +1,7 @@
 namespace okiro
 
 fn request(mut c: Engine, data: [u8]) -> Reply
-    needs { PowerAssertions, SystemSleepControl, LidSensor, AlarmPlayer, BarSink } {
+    needs { PowerAssertions, BatteryMonitor, SystemSleepControl, LidSensor, AlarmPlayer, BarSink } {
     let text = std.bytes.to_str(data) ?? ""
     let decoded = try std.json.decode<Vec<str>>(text)
     let .Ok(args) = move decoded else { return rejected("invalid request") }

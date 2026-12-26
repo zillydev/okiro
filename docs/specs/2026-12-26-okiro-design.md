@@ -31,7 +31,7 @@ Each notification refreshes the watches. A change in existence, device, inode, s
 
 ## Sessions and power
 
-The engine applies elapsed whole seconds with fractional carry from the monotonic clock. The battery and helper poll every 30 seconds. A positive cutoff ends a session only if an internal battery is present, AC is disconnected and the percentage is strictly below the threshold. Zero disables the cutoff.
+The engine applies elapsed whole seconds with fractional carry from the monotonic clock. The engine polls the battery and helper every 30 seconds. It also reads the battery at startup, before starting a session and before applying a valid configuration. A positive cutoff ends a session only if an internal battery is present, AC is disconnected and the percentage is strictly below the threshold. Zero disables the cutoff.
 
 | Session | IOKit assertions | System sleep override |
 |---|---|---|

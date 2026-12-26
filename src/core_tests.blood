@@ -423,3 +423,43 @@ test "disabling warnings cancels a burst even without a repeat timer" {
         assert c.shutdown()
     }
 }
+
+test "plugging in allows a blocked toggle before the next battery sweep" {
+    provide { InMemory } {
+        let battery = BatterySnapshot { has_battery: true, percent: 4 }
+        SimulationControl.configure(Simulation { battery })
+        let c = Engine.startup()
+        c.toggle()
+        assert c.state.session == .Idle && !c.state.battery.on_ac
+        let plugged = SimulationControl.inspect()
+        plugged.battery.on_ac = true
+        SimulationControl.configure(plugged)
+        c.toggle()
+        assert c.state.session.active() && c.state.battery.on_ac
+        verify_handles(c)
+        assert c.shutdown()
+        assert_clean()
+    }
+}
+
+test "plugging in protects a running session on cutoff reload before the next battery sweep" {
+    provide { InMemory } {
+        let battery = BatterySnapshot { has_battery: true, percent: 12 }
+        SimulationControl.configure(Simulation { battery, helper: true })
+        let c = Engine.startup()
+        c.toggle()
+        c.tick(3)
+        assert c.state.session.active() && !c.state.battery.on_ac
+        let before = c.state.session
+        let plugged = SimulationControl.inspect()
+        plugged.battery.on_ac = true
+        plugged.config_text = "{\"low_battery_percent\":20}"
+        SimulationControl.configure(plugged)
+        c.reload_config()
+        assert c.state.config.low_battery_percent == 20 && c.state.battery.on_ac
+        assert c.state.session == before && c.disable_sleep_active
+        verify_handles(c)
+        assert c.shutdown()
+        assert_clean()
+    }
+}
