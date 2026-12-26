@@ -14,7 +14,6 @@
     <key>RunAtLoad</key><true/>
     <key>KeepAlive</key><true/>
     <key>ThrottleInterval</key><integer>5</integer>
-    <key>StandardOutPath</key><string>@HOME@/Library/Logs/okiro.out.log</string>
     <key>StandardErrorPath</key><string>@HOME@/Library/Logs/okiro.err.log</string>
     <key>ProcessType</key><string>Background</string>
 </dict>
