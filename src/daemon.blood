@@ -48,7 +48,7 @@ fn run_daemon(socket: str) -> Reply
         }
         if event == -2 { break }
         if event == -3 {
-            c.dispatch(.BatteryUpdate(BatteryMonitor.snapshot()))
+            c.poll_power()
         } else if event > 0 {
             let was_idle = !c.state.session.active()
             let response = request(mut c, buf.view_of()[0..event.to_u64()])

@@ -289,7 +289,8 @@ test "external restoration clears a removed helper's active override" {
         removed.helper = false
         removed.disabled = false
         SimulationControl.configure(removed)
-        c.dispatch(.SetHelperAvailable(false))
+        c.poll_power()
+        assert !c.state.helper_available
         assert c.power_ok && !c.disable_sleep_active && c.system_sleep_id.is_some()
         assert c.shutdown()
         assert_clean()
@@ -338,6 +339,49 @@ test "unknown startup state without helper stays pending until a successful read
         SimulationControl.configure(known)
         c.dispatch(.Tick(1))
         assert c.power_ok && !c.disable_sleep_active
+        assert_clean()
+    }
+}
+
+test "power polling enables battery lid mode after installation or a transient failure" {
+    provide { InMemory } {
+        for installed in [false, true] {
+            SimulationControl.configure(Simulation { helper: installed, fail_enable: installed })
+            let c = Controller.startup()
+            c.dispatch(.SetLidMode(.Battery))
+            c.dispatch(.StartIndefinite)
+            assert !c.state.helper_available && !c.disable_sleep_active
+            let lid = c.system_sleep_id
+            let ready = SimulationControl.inspect()
+            ready.helper = true
+            ready.fail_enable = false
+            SimulationControl.configure(ready)
+            c.poll_power()
+            assert c.state.helper_available && c.disable_sleep_active
+            assert c.system_sleep_id == lid && lid.is_some()
+            verify_handles(c)
+            c.poll_power()
+            assert SimulationControl.inspect().changes.len() == ready.changes.len() + 1
+            assert c.shutdown()
+            assert_clean()
+        }
+    }
+}
+
+test "a newly installed helper cannot override a simultaneous low battery cutoff" {
+    provide { InMemory } {
+        let c = Controller.startup()
+        c.dispatch(.SetLidMode(.Battery))
+        c.dispatch(.StartTimed(120))
+        c.dispatch(.Tick(7))
+        let poll = SimulationControl.inspect()
+        poll.helper = true
+        poll.battery = BatterySnapshot { has_battery: true, percent: 4 }
+        SimulationControl.configure(poll)
+        c.poll_power()
+        assert c.state.helper_available && c.state.session == .Idle
+        assert SimulationControl.inspect().changes.is_empty()
+        assert c.state.stats.session_durations == [7u64]
         assert_clean()
     }
 }
