@@ -1,0 +1,56 @@
+namespace okiro
+
+pub service SystemSleepControl {
+    fn is_helper_available() -> bool;
+    fn read_sleep_disabled() -> bool;
+    fn set_disable_sleep(enabled: bool) -> bool;
+}
+
+priv fn sleep_disabled(output: str) -> bool {
+    for line in output.lines() {
+        let fields = std.text.split_whitespace(line)
+        if fields.len() == 2 && fields[0] == "SleepDisabled" { return fields[1] == "1" }
+    }
+    false
+}
+
+priv fn helper_installed() -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists("/etc/sudoers.d/okiro-pmset") ?? false
+}
+
+priv fn run_power_command(program: str, move args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args
+    cmd.timeout_ns = 3000000000
+    let result = try std.sys.Process.run_status(cmd)
+    let .Ok(output) = move result else { return .None }
+    if output.status != .Code(0) || output.timed_out { return .None }
+    .Some(output.stdout)
+}
+
+priv fn dry_pmset() -> bool needs { std.sys.Env } {
+    std.sys.Env.var("OKIRO_DRY_PMSET") == .Some("1")
+}
+
+pub layer SystemSleepControl.Mac: SystemSleepControl needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let dry: bool = dry_pmset()
+    let simulated: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
+
+    fn is_helper_available() -> bool { dry || helper_installed() }
+
+    fn read_sleep_disabled() -> bool {
+        if dry { return simulated.with_mutex { mut value => value } }
+        let .Some(output) = run_power_command("/usr/bin/pmset", ["-g"]) else { return false }
+        sleep_disabled(output)
+    }
+
+    fn set_disable_sleep(enabled: bool) -> bool {
+        if dry {
+            simulated.with_mutex { mut value => value = enabled }
+            return true
+        }
+        if !helper_installed() { return false }
+        let bit = if enabled { "1" } else { "0" }
+        run_power_command("/usr/bin/sudo", ["-n", "/usr/bin/pmset", "-a", "disablesleep", bit]).is_some()
+    }
+}

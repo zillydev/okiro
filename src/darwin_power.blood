@@ -1,0 +1,106 @@
+namespace okiro
+
+@derive(Copy, Eq)
+pub enum AssertionKind { IdleSystem, IdleDisplay, SystemSleep }
+
+pub service PowerAssertions {
+    fn acquire(kind: AssertionKind) -> Option<u32>;
+    fn release(id: u32) -> bool;
+}
+
+pub service BatteryMonitor {
+    fn snapshot() -> BatterySnapshot;
+}
+
+@repr(transparent) @derive(Copy)
+pub struct CfRef { raw: u64 }
+
+pub extern service CoreFoundation {
+    fn string(alloc: u64, text: std.ffi.CStr, encoding: u32) -> CfRef = "CFStringCreateWithCString";
+    fn equal(a: CfRef, b: CfRef) -> u8 = "CFEqual";
+    fn release(value: CfRef) = "CFRelease";
+    fn count(array: CfRef) -> i64 = "CFArrayGetCount";
+    fn at(array: CfRef, index: i64) -> CfRef = "CFArrayGetValueAtIndex";
+    fn get(dict: CfRef, key: CfRef) -> CfRef = "CFDictionaryGetValue";
+    fn number(value: CfRef, kind: i64, mut result: i32) -> u8 = "CFNumberGetValue";
+}
+
+pub extern service DarwinPower {
+    fn create(kind: CfRef, level: u32, reason: CfRef, mut id: u32) -> i32 = "IOPMAssertionCreateWithName";
+    fn release(id: u32) -> i32 = "IOPMAssertionRelease";
+    fn info() -> CfRef = "IOPSCopyPowerSourcesInfo";
+    fn sources(info: CfRef) -> CfRef = "IOPSCopyPowerSourcesList";
+    fn description(info: CfRef, source: CfRef) -> CfRef = "IOPSGetPowerSourceDescription";
+}
+
+priv fn cf_string(text: std.ffi.CStr) -> CfRef needs { CoreFoundation } {
+    CoreFoundation.string(0, text, 0x08000100u32)
+}
+
+pub layer PowerAssertions.IOKit: PowerAssertions needs { CoreFoundation, DarwinPower } {
+    fn acquire(kind: AssertionKind) -> Option<u32> {
+        let key = match kind {
+            .IdleSystem => cf_string(c"PreventUserIdleSystemSleep")
+            .IdleDisplay => cf_string(c"PreventUserIdleDisplaySleep")
+            .SystemSleep => cf_string(c"PreventSystemSleep")
+        }
+        if key.raw == 0 { return .None }
+        defer CoreFoundation.release(key)
+        let reason = cf_string(c"okiro keep-awake session")
+        if reason.raw == 0 { return .None }
+        defer CoreFoundation.release(reason)
+        let id = 0u32
+        if DarwinPower.create(key, 255, reason, mut id) != 0 { return .None }
+        .Some(id)
+    }
+
+    fn release(id: u32) -> bool { DarwinPower.release(id) == 0 }
+}
+
+// Dictionary entries are borrowed from the description owned by the power source snapshot.
+priv fn field(desc: CfRef, name: std.ffi.CStr) -> CfRef needs { CoreFoundation } {
+    let key = cf_string(name)
+    if key.raw == 0 { return key }
+    defer CoreFoundation.release(key)
+    CoreFoundation.get(desc, key)
+}
+
+priv fn matches_value(value: CfRef, expected: std.ffi.CStr) -> bool needs { CoreFoundation } {
+    if value.raw == 0 { return false }
+    let text = cf_string(expected)
+    if text.raw == 0 { return false }
+    defer CoreFoundation.release(text)
+    CoreFoundation.equal(value, text) != 0
+}
+
+priv fn capacity(desc: CfRef, name: std.ffi.CStr) -> Option<i32> needs { CoreFoundation } {
+    let value = field(desc, name)
+    let result = 0i32
+    if value.raw == 0 || CoreFoundation.number(value, 3, mut result) == 0 { return .None }
+    .Some(result)
+}
+
+pub layer BatteryMonitor.IOKit: BatteryMonitor needs { CoreFoundation, DarwinPower } {
+    fn snapshot() -> BatterySnapshot {
+        let info = DarwinPower.info()
+        if info.raw == 0 { return BatterySnapshot {} }
+        defer CoreFoundation.release(info)
+        let sources = DarwinPower.sources(info)
+        if sources.raw == 0 { return BatterySnapshot {} }
+        defer CoreFoundation.release(sources)
+        for i in 0i64..CoreFoundation.count(sources) {
+            let source = CoreFoundation.at(sources, i)
+            if source.raw == 0 { continue }
+            let desc = DarwinPower.description(info, source)
+            if desc.raw == 0 || !matches_value(field(desc, c"Type"), c"InternalBattery") { continue }
+            let .Some(current) = capacity(desc, c"Current Capacity") else { continue }
+            let .Some(maximum) = capacity(desc, c"Max Capacity") else { continue }
+            if maximum <= 0 { continue }
+            let bounded = std.num.clamp(current, 0i32, maximum)
+            let percent = (bounded.to_i64() * 100 / maximum.to_i64()).to_i32()
+            let on_ac = matches_value(field(desc, c"Power Source State"), c"AC Power")
+            return BatterySnapshot { has_battery: true, percent, on_ac }
+        }
+        BatterySnapshot {}
+    }
+}

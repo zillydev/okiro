@@ -1,9 +1,16 @@
 namespace okiro
 
 pub fn main() -> u8 {
-    let .Some(.Timed(secs)) = parse_duration("15m") else { return 1u8 }
-    let (running, _) = step(DomainState {}, .StartTimed(secs))
-    let (idle, _) = step(move running, .Tick(secs))
-    if derive_power_policy(idle).prevent_idle_system || idle.stats.total_run_time_secs != secs { return 1u8 }
-    if project_bar(idle, false).icon_color == SUBTEXT { 0u8 } else { 1u8 }
+    provide { InMemory } {
+        let .Some(.Timed(secs)) = parse_duration("15m") else { return 1u8 }
+        let controller = Controller.startup()
+        controller.dispatch(.StartTimed(secs))
+        controller.dispatch(.Tick(secs))
+        if !controller.shutdown() { return 1u8 }
+        let result = SimulationControl.inspect()
+        if result.saved.stats.total_run_time_secs != secs || !result.active.is_empty() || result.double_release {
+            return 1u8
+        }
+        0u8
+    }
 }

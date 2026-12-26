@@ -2,6 +2,20 @@ Package {
     name: "okiro"
     version: "0.1.0"
     entry: "okiro.main"
-    caps: []
     test_deps: [Dep { name: "verify", source: .Blood }]
+    ffi: Ffi {
+        symbols: [
+            "IOPMAssertionCreateWithName", "IOPMAssertionRelease",
+            "IOPSCopyPowerSourcesInfo", "IOPSCopyPowerSourcesList", "IOPSGetPowerSourceDescription",
+            "CFStringCreateWithCString", "CFEqual", "CFRelease",
+            "CFArrayGetCount", "CFArrayGetValueAtIndex", "CFDictionaryGetValue", "CFNumberGetValue",
+            "CFURLCreateFromFileSystemRepresentation",
+            "AudioServicesCreateSystemSoundID", "AudioServicesPlaySystemSound", "AudioServicesDisposeSystemSoundID",
+            "okiro_bar_send",
+        ]
+        macos: Link {
+            c_sources: ["native/sketchybar_mach.c"]
+            frameworks: ["IOKit", "CoreFoundation", "AudioToolbox"]
+        }
+    }
 }

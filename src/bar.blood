@@ -1,0 +1,54 @@
+namespace okiro
+
+pub service BarSink {
+    fn send_batch(args: Vec<str>) -> bool;
+}
+
+pub extern service SketchyBarMach {
+    fn send(bar: [u8], bytes: [u8]) -> u8 = "okiro_bar_send";
+}
+
+priv fn drawing(visible: bool) -> str { if visible { "on" } else { "off" } }
+
+priv fn color_hex(color: u32) -> str {
+    "0x${std.text.fmt_hex_u64(color.to_u64(), 8)}"
+}
+
+pub fn encode_bar_args(view_model: BarViewModel) -> Vec<str> {
+    let args = [
+        "--set", view_model.name.clone(),
+        "icon=${view_model.icon}", "icon.color=${color_hex(view_model.icon_color)}",
+        "label=${view_model.label}", "label.drawing=${drawing(!view_model.label.is_empty())}",
+        "popup.drawing=${drawing(view_model.popup_open)}",
+    ]
+    for row in view_model.rows {
+        args.push("--set")
+        args.push(row.name.clone())
+        args.push("label=${row.label}")
+        args.push("label.color=${color_hex(row.color)}")
+        args.push("drawing=${drawing(row.visible)}")
+    }
+    args
+}
+
+priv fn bar_message(args: Vec<str>) -> Option<std.bytes.Bytes> {
+    if args.is_empty() { return .None }
+    let bytes = std.bytes.Bytes.new()
+    for arg in args {
+        // Reserve both the argument terminator and the final empty argument.
+        if arg.is_empty() || bytes.len() > 65534 || arg.len() > 65534 - bytes.len() { return .None }
+        for i in 0u64..arg.len() { if arg.byte(i) == 0 { return .None } }
+        bytes.push_str(arg)
+        bytes.push_byte(0)
+    }
+    bytes.push_byte(0)
+    .Some(bytes)
+}
+
+pub layer BarSink.Mach: BarSink needs { SketchyBarMach, std.sys.Env } {
+    fn send_batch(args: Vec<str>) -> bool {
+        let .Some(bytes) = bar_message(args) else { return false }
+        let name = std.sys.Env.var("BAR_NAME") ?? "sketchybar"
+        SketchyBarMach.send(name, bytes.view_of()) != 0
+    }
+}

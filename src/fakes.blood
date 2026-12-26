@@ -1,0 +1,91 @@
+namespace okiro
+
+pub struct Simulation {
+    pub battery: BatterySnapshot = BatterySnapshot {}
+    pub helper: bool = false
+    pub disabled: bool = false
+    pub fail_enable: bool = false
+    pub fail_restore: bool = false
+    pub fail_save: bool = false
+    pub fail_release: bool = false
+    pub fail_acquire: bool = false
+    pub fail_bar: bool = false
+    pub active: Map<u32, AssertionKind> = Map.new<u32, AssertionKind>()
+    pub created: u32 = 0
+    pub released: u32 = 0
+    pub double_release: bool = false
+    pub changes: Vec<bool> = []
+    pub sounds: Vec<SoundCue> = []
+    pub saved: StoredState = StoredState {}
+    pub saves: u64 = 0
+    pub batch: Vec<str> = []
+    pub batches: u64 = 0
+}
+
+pub service SimulationControl {
+    fn inspect() -> Simulation;
+    fn configure(settings: Simulation);
+}
+
+pub layer InMemory: PowerAssertions, BatteryMonitor, SystemSleepControl, StateStore, SoundPlayer, BarSink, SimulationControl {
+    let state: std.sync.Shared<std.sync.Mutex<Simulation>> = std.sync.Shared.new_mutex<Simulation>(Simulation {})
+
+    fn inspect() -> Simulation { state.with_mutex { mut s => s.clone() } }
+    fn configure(settings: Simulation) { state.with_mutex { mut s => s = settings.clone() } }
+
+    fn acquire(kind: AssertionKind) -> Option<u32> {
+        state.with_mutex { mut s =>
+            if s.fail_acquire { Option<u32>.None } else {
+                s.created = s.created + 1
+                s.active.insert(s.created, kind)
+                Option.Some(s.created)
+            }
+        }
+    }
+
+    fn release(id: u32) -> bool {
+        state.with_mutex { mut s =>
+            if s.fail_release { false } else if s.active.remove(id).is_some() {
+                s.released = s.released + 1
+                true
+            } else {
+                s.double_release = true
+                false
+            }
+        }
+    }
+
+    fn snapshot() -> BatterySnapshot { state.with_mutex { mut s => s.battery } }
+    fn is_helper_available() -> bool { state.with_mutex { mut s => s.helper } }
+    fn read_sleep_disabled() -> bool { state.with_mutex { mut s => s.disabled } }
+
+    fn set_disable_sleep(enabled: bool) -> bool {
+        state.with_mutex { mut s =>
+            s.changes.push(enabled)
+            let ok = s.helper && !(enabled && s.fail_enable) && !(!enabled && s.fail_restore)
+            if ok { s.disabled = enabled }
+            ok
+        }
+    }
+
+    fn load() -> StoredState { state.with_mutex { mut s => s.saved.clone() } }
+    fn save(saved: StoredState) -> bool {
+        state.with_mutex { mut s =>
+            if !s.fail_save {
+                s.saved = saved.clone()
+                s.saves = s.saves + 1
+            }
+            !s.fail_save
+        }
+    }
+
+    fn play(cue: SoundCue) { state.with_mutex { mut s => s.sounds.push(cue) } }
+
+    fn send_batch(args: Vec<str>) -> bool {
+        state.with_mutex { mut s =>
+            s.batches = s.batches + 1
+            s.batch = args.clone()
+            !s.fail_bar
+        }
+    }
+}

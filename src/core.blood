@@ -1,0 +1,98 @@
+namespace okiro
+
+pub struct Controller {
+    pub state: DomainState = DomainState {}
+    pub idle_system_id: Option<u32> = .None
+    pub idle_display_id: Option<u32> = .None
+    pub system_sleep_id: Option<u32> = .None
+    pub disable_sleep_active: bool = false
+    pub popup_open: bool = false
+    pub persist_pending: bool = false
+    pub power_ok: bool = true
+    pub bar_ok: bool = false
+}
+
+priv fn reconcile_id(mut slot: Option<u32>, kind: AssertionKind, want: bool) -> bool needs { PowerAssertions } {
+    if slot is .Some(id) {
+        if want { return true }
+        if !PowerAssertions.release(id) { return false }
+        slot = .None
+    } else if want {
+        slot = PowerAssertions.acquire(kind)
+        return slot.is_some()
+    }
+    true
+}
+
+priv fn restore_sleep(mut c: Controller) -> bool needs { SystemSleepControl } {
+    if !c.disable_sleep_active { return true }
+    if !SystemSleepControl.set_disable_sleep(false) { return false }
+    c.disable_sleep_active = false
+    true
+}
+
+priv fn reconcile_power(mut c: Controller) -> bool needs { PowerAssertions, SystemSleepControl } {
+    let policy = derive_power_policy(c.state)
+    // Each slot must be reconciled even if another operation fails.
+    let system = reconcile_id(mut c.idle_system_id, .IdleSystem, policy.prevent_idle_system)
+    let display = reconcile_id(mut c.idle_display_id, .IdleDisplay, policy.prevent_idle_display)
+    let lid = reconcile_id(mut c.system_sleep_id, .SystemSleep, policy.prevent_system_sleep)
+    let assertions_ok = system && display && lid
+    if !policy.want_disable_sleep || !assertions_ok {
+        let restored = restore_sleep(mut c)
+        return restored && assertions_ok
+    }
+    if !c.disable_sleep_active {
+        if !SystemSleepControl.set_disable_sleep(true) {
+            c.state.helper_available = false
+            // A timeout can arrive after the system has accepted the write.
+            c.disable_sleep_active = SystemSleepControl.read_sleep_disabled()
+            return restore_sleep(mut c)
+        }
+        c.disable_sleep_active = true
+    }
+    true
+}
+
+priv fn publish(mut c: Controller) needs { StateStore, BarSink } {
+    if c.persist_pending {
+        let saved = StoredState { prefs: c.state.prefs, stats: c.state.stats.clone() }
+        c.persist_pending = !StateStore.save(saved)
+    }
+    c.bar_ok = BarSink.send_batch(encode_bar_args(project_bar(c.state, c.popup_open)))
+}
+
+pub fn Controller.startup() -> Controller
+    needs { PowerAssertions, BatteryMonitor, SystemSleepControl, StateStore, BarSink } {
+    let stored = StateStore.load()
+    let state = DomainState {
+        prefs: stored.prefs, stats: stored.stats,
+        helper_available: SystemSleepControl.is_helper_available()
+    }
+    let orphan = SystemSleepControl.read_sleep_disabled()
+    let (idle, recovery) = step(move state, .StartupRecover(orphan))
+    let c = Controller { state: idle, disable_sleep_active: recovery.clear_disable_sleep_orphan }
+    c.power_ok = reconcile_power(mut c)
+    c.state.battery = BatteryMonitor.snapshot()
+    publish(mut c)
+    c
+}
+
+pub fn Controller.dispatch(mut c: Controller, action: Action)
+    needs { PowerAssertions, SystemSleepControl, StateStore, SoundPlayer, BarSink } {
+    let (next, effects) = step(move c.state, action)
+    c.state = next
+    if effects.clear_disable_sleep_orphan { c.disable_sleep_active = true }
+    c.power_ok = reconcile_power(mut c)
+    if effects.sound != .None { SoundPlayer.play(effects.sound) }
+    c.persist_pending = c.persist_pending || effects.persist_needed
+    publish(mut c)
+}
+
+pub fn Controller.shutdown(mut c: Controller) -> bool
+    needs { PowerAssertions, SystemSleepControl, StateStore, SoundPlayer, BarSink } {
+    c.popup_open = false
+    c.dispatch(.Shutdown)
+    if !c.power_ok { c.power_ok = reconcile_power(mut c) }
+    c.power_ok && !c.persist_pending
+}

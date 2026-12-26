@@ -1,0 +1,136 @@
+namespace okiro
+
+test "IOKit creates and immediately releases one idle system assertion" {
+    provide { CoreFoundation, DarwinPower, PowerAssertions.IOKit } {
+        let id = PowerAssertions.acquire(.IdleSystem)
+        let released = match id {
+            .Some(handle) => PowerAssertions.release(handle)
+            .None => false
+        }
+        assert released
+    }
+}
+
+test "IOKit reads the internal battery" {
+    provide { CoreFoundation, DarwinPower, BatteryMonitor.IOKit } {
+        let reading = BatteryMonitor.snapshot()
+        assert reading.has_battery && reading.percent >= 0 && reading.percent <= 100
+    }
+}
+
+test "Mach sink rejects absent service without sending to the live bar" {
+    provide { std.sys.Env.Test, SketchyBarMach, BarSink.Mach } {
+        std.sys.Env.Test.set("BAR_NAME", "okiro-test-nonexistent")
+        let args = encode_bar_args(project_bar(DomainState {}, false))
+        for _ in 0u64..3u64 { assert !BarSink.send_batch(args) }
+    }
+}
+
+test "bar wire format preserves individual arguments and rejects overflow" {
+    let .Some(bytes) = bar_message(["a", "b c"]) else { assert false; return }
+    assert bytes.view_of().to_vec() == [97u8, 0, 98, 32, 99, 0, 0]
+    assert bar_message([]).is_none()
+    assert bar_message(["a", ""]).is_none()
+    assert bar_message(["a\x00b"]).is_none()
+    let large = ""
+    for _ in 0u64..65534u64 { large.push("x") }
+    let .Some(full) = bar_message([large.clone()]) else { assert false; return }
+    assert full.len() == 65536
+    assert bar_message([large.clone(), "x"]).is_none()
+    large.push("x")
+    assert bar_message([large]).is_none()
+}
+
+test "disk store atomically replaces state and recovers from invalid JSON" {
+    provide { std.sys.Host } {
+        let root = std.sys.Fs.resolve(".blood")?
+        let temp = std.r#test.TempDir.new_in(root, "store")?
+        defer temp.close()?
+        let dir = temp.join("settings")?
+        let path = std.path.join(dir, "state.json")
+        provide { StateStore.Disk(dir.clone()) } {
+            assert StateStore.load() == StoredState {}
+            let state = StoredState {
+                prefs: Prefs { lid_mode: .Battery, low_battery_threshold: 25, sounds_enabled: false, show_bar_timer: true }
+                stats: Stats { session_count: 2, total_run_time_secs: 181, session_durations: [61, 120] }
+            }
+            assert StateStore.save(state)
+            assert StateStore.load() == state
+            let first = std.sys.Fs.stat(path)?
+            assert StateStore.save(StoredState {})
+            assert std.sys.Fs.stat(path)?.inode != first.inode
+            assert std.sys.Fs.list(dir)?.len() == 1
+            assert StateStore.load() == StoredState {}
+            for invalid in ["", "garbage", "{", "{\"prefs\":", "null", "[]", "${std.json.encode(state)}?"] {
+                std.sys.write_text(path, invalid)?
+                assert StateStore.load() == StoredState {}
+            }
+            let bad = state.clone()
+            bad.prefs.low_battery_threshold = 99
+            std.sys.write_text(path, std.json.encode(bad))?
+            assert StateStore.load() == StoredState {}
+            bad.prefs.low_battery_threshold = 10
+            bad.stats.total_run_time_secs = 0
+            std.sys.write_text(path, std.json.encode(bad))?
+            assert StateStore.load() == StoredState {}
+        }
+    }
+}
+
+test "state path resolves explicit override, environment, then home" {
+    provide { std.sys.Env.Test } {
+        assert state_dir("") == .None
+        std.sys.Env.Test.set("HOME", "/home/example")
+        assert state_dir("") == .Some("/home/example/Library/Application Support/okiro")
+        std.sys.Env.Test.set("OKIRO_STATE_DIR", "/custom")
+        assert state_dir("") == .Some("/custom")
+        assert state_dir("/explicit") == .Some("/explicit")
+    }
+}
+
+test "pmset output matches only the complete SleepDisabled setting" {
+    assert sleep_disabled("System-wide power settings:\n SleepDisabled\t 1\n sleep 0\n")
+    assert !sleep_disabled(" SleepDisabled 0\n")
+    assert !sleep_disabled("NoSleepDisabled 1\nSleepDisabled 10\n")
+    assert !sleep_disabled("sleep 1")
+}
+
+test "dry system sleep control keeps changes in memory without a host process" {
+    provide { std.sys.Env.Test, std.sys.Process.Test, std.sys.Fs.Empty } {
+        std.sys.Env.Test.set("OKIRO_DRY_PMSET", "1")
+        provide { SystemSleepControl.Mac } {
+            assert SystemSleepControl.is_helper_available()
+            assert !SystemSleepControl.read_sleep_disabled()
+            assert SystemSleepControl.set_disable_sleep(true)
+            assert SystemSleepControl.read_sleep_disabled()
+            assert SystemSleepControl.set_disable_sleep(false)
+            assert !SystemSleepControl.read_sleep_disabled()
+        }
+    }
+}
+
+test "macOS sleep control refuses an absent rule" {
+    provide { std.sys.Env.Test, std.sys.Process.Test, std.sys.Fs.Empty, SystemSleepControl.Mac } {
+        assert !SystemSleepControl.is_helper_available()
+        assert !SystemSleepControl.set_disable_sleep(true)
+    }
+}
+
+test "isolated macOS layers start and shut down idle with sound muted" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Process.Test } {
+        std.sys.Env.Test.set("BAR_NAME", "okiro-test-nonexistent")
+        std.sys.Env.Test.set("OKIRO_DRY_PMSET", "1")
+        std.sys.Env.Test.set("OKIRO_NO_SOUND", "1")
+        let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve(".blood")?, "platform")?
+        defer temp.close()?
+        provide { CoreFoundation, DarwinPower, SystemAudio, SketchyBarMach,
+            PowerAssertions.IOKit, BatteryMonitor.IOKit, SystemSleepControl.Mac,
+            StateStore.Disk(temp.path().clone()), SoundPlayer.Mac, BarSink.Mach } {
+            let c = Controller.startup()
+            assert c.state.session == .Idle && !c.bar_ok && c.power_ok && c.state.battery.has_battery
+            SoundPlayer.play(.Start)
+            assert c.shutdown()
+            assert std.sys.Fs.exists(temp.join("state.json")?)?
+        }
+    }
+}
