@@ -1,38 +1,41 @@
 namespace okiro
 
+@derive(Copy, Eq)
+priv enum TimerInput { Begin { seconds: u64 }, Second }
+
 @derive(Copy)
 priv struct Countdown { stalled: bool = false }
 
-impl verify.Model<u64, Action> for Countdown {
+impl verify.Model<u64, TimerInput> for Countdown {
     fn init(_m: Self, mut out: Vec<u64>) { out.push(0) }
 
-    fn actions(_m: Self, left: u64, mut out: Vec<Action>) {
+    fn actions(_m: Self, left: u64, mut out: Vec<TimerInput>) {
         if left == 0 {
-            for seconds in 1u64..=60u64 { out.push(.Start { duration: .Timed(seconds), overrides: SessionOverrides {} }) }
+            for seconds in 1u64..=60u64 { out.push(.Begin(seconds)) }
         } else {
-            out.push(.Tick(1))
+            out.push(.Second)
         }
     }
 
-    fn step(m: Self, left: u64, action: Action) -> Option<u64> {
+    fn step(m: Self, left: u64, action: TimerInput) -> Option<u64> {
         match action {
-            .Start { duration: .Timed(n), .. } if left == 0 && n > 0 && n <= 60 => .Some(n)
-            .Tick(1) if left > 0 => .Some(if m.stalled { left } else { left - 1 })
+            .Begin(n) if left == 0 && n > 0 && n <= 60 => .Some(n)
+            .Second if left > 0 => .Some(if m.stalled { left } else { left - 1 })
             _ => .None
         }
     }
 }
 
-impl verify.Named<Action> for Countdown {
-    fn action_name(_m: Self, action: Action) -> str {
+impl verify.Named<TimerInput> for Countdown {
+    fn action_name(_m: Self, action: TimerInput) -> str {
         match action {
-            .Start { duration: .Timed(n), .. } => "start ${n}s"
+            .Begin(n) => "start ${n}s"
             _ => "tick"
         }
     }
 }
 
-impl verify.Temporal<u64, Action, bool, bool> for Countdown {
+impl verify.Temporal<u64, TimerInput, bool, bool> for Countdown {
     fn holds(_m: Self, _pred: bool, left: u64) -> bool { left == 0 }
 
     fn properties(_m: Self, mut props: Vec<verify.Property<bool>>, mut _fair: Vec<verify.Fairness<bool>>) {
@@ -42,11 +45,19 @@ impl verify.Temporal<u64, Action, bool, bool> for Countdown {
 
 priv struct Timer { state: DomainState = DomainState {} }
 
-impl verify.Sut<u64, Action> for Timer {
+impl verify.Sut<u64, TimerInput> for Timer {
     fn reset(mut sut: Self) { sut.state = DomainState {} }
 
-    fn apply(mut sut: Self, action: Action) fails { verify.Refused } {
-        let (next, _) = okiro.step(move sut.state, action)
+    fn apply(mut sut: Self, action: TimerInput) fails { verify.Refused } {
+        let event = match action {
+            .Begin(seconds) => {
+                let (configured, _) = okiro.step(move sut.state, .ReloadConfig(Config { default_duration: .Timed(seconds) }))
+                sut.state = configured
+                Action.QuickToggle
+            }
+            .Second => Action.Tick(1)
+        }
+        let (next, _) = okiro.step(move sut.state, event)
         sut.state = next
     }
 
@@ -60,7 +71,7 @@ impl verify.Sut<u64, Action> for Timer {
 }
 
 test "proof countdown reaches idle in exactly the remaining ticks" {
-    let spec = verify.spec<Countdown, u64, Action>(Countdown {})
+    let spec = verify.spec<Countdown, u64, TimerInput>(Countdown {})
     let graph = spec.explore(.{ name: "countdown" })
     assert graph.states_len() == 61 && graph.generated_edges() == 120
     spec.liveness(graph, .{ name: "expiry" })
@@ -69,7 +80,7 @@ test "proof countdown reaches idle in exactly the remaining ticks" {
 }
 
 test "proof liveness rejects a stalled timer" {
-    let spec = verify.spec<Countdown, u64, Action>(Countdown { stalled: true })
+    let spec = verify.spec<Countdown, u64, TimerInput>(Countdown { stalled: true })
     let graph = spec.explore(.{})
     let verdict = spec.try_liveness(graph, .{})
     verify.breaks("stalled timer", verdict, .{}).assert_caught()
@@ -83,10 +94,10 @@ test "proof arbitrary positive countdowns decrease exactly until expiry" {
         let (running, _) = step(move ready, .QuickToggle)
         let (next, effects) = step(move running, .Tick(dt))
         if dt >= remaining {
-            next.session == .Idle && next.stats.session_durations == [remaining] && effects.sound == .End
+            next.session == .Idle && effects == Effects { cancel_alarm: true }
         } else {
             next.session == .ActiveTimed { started_at: 0, elapsed_secs: dt, remaining_secs: remaining - dt } &&
-                next.stats == Stats {} && effects.sound == .None
+                effects == Effects {}
         }
     }
 }

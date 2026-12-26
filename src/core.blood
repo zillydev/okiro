@@ -1,13 +1,12 @@
 namespace okiro
 
-pub struct Controller {
+pub struct Engine {
     pub state: DomainState = DomainState {}
     pub idle_system_id: Option<u32> = .None
     pub idle_display_id: Option<u32> = .None
     pub system_sleep_id: Option<u32> = .None
     pub disable_sleep_active: bool = false
     pub config_error: Option<str> = .None
-    pub persist_pending: bool = false
     pub power_ok: bool = true
     pub bar_ok: bool = false
 }
@@ -28,14 +27,14 @@ priv fn sleep_may_be_disabled() -> bool needs { SystemSleepControl } {
     SystemSleepControl.read_sleep_disabled() != .Some(false)
 }
 
-priv fn restore_sleep(mut c: Controller) -> bool needs { SystemSleepControl } {
+priv fn restore_sleep(mut c: Engine) -> bool needs { SystemSleepControl } {
     if !c.disable_sleep_active { return true }
     if !SystemSleepControl.set_disable_sleep(false) && sleep_may_be_disabled() { return false }
     c.disable_sleep_active = false
     true
 }
 
-priv fn reconcile_power(mut c: Controller) -> bool needs { PowerAssertions, SystemSleepControl } {
+priv fn reconcile_power(mut c: Engine) -> bool needs { PowerAssertions, SystemSleepControl } {
     let policy = derive_power_policy(c.state)
     // Each slot must be reconciled even if another operation fails.
     let system = reconcile_id(mut c.idle_system_id, .IdleSystem, policy.prevent_idle_system)
@@ -59,21 +58,14 @@ priv fn reconcile_power(mut c: Controller) -> bool needs { PowerAssertions, Syst
     true
 }
 
-priv fn publish(mut c: Controller) needs { StatsStore, BarSink } {
-    if c.persist_pending {
-        c.persist_pending = !StatsStore.save(c.state.stats)
-    }
-    c.refresh_bar()
-}
-
-fn Controller.refresh_bar(mut c: Controller) needs { BarSink } {
+fn Engine.refresh_bar(mut c: Engine) needs { BarSink } {
     c.bar_ok = BarSink.send_batch(encode_bar_args(project_bar(c.state)))
 }
 
-pub fn Controller.startup() -> Controller
-    needs { PowerAssertions, BatteryMonitor, SystemSleepControl, ConfigStore, StatsStore, BarSink } {
+pub fn Engine.startup() -> Engine
+    needs { PowerAssertions, BatteryMonitor, SystemSleepControl, ConfigStore, LidSensor, AlarmPlayer, BarSink } {
     let state = DomainState {
-        stats: StatsStore.load()
+        lid_closed: LidSensor.is_closed()
         helper_available: SystemSleepControl.is_helper_available()
     }
     let config_error: Option<str> = .None
@@ -81,46 +73,62 @@ pub fn Controller.startup() -> Controller
         .Ok(config) => state.config = config
         .Err(message) => config_error = .Some(message.clone())
     }
-    let orphan = sleep_may_be_disabled()
-    let (idle, recovery) = step(move state, .StartupRecover(orphan))
-    let c = Controller { state: idle, config_error, disable_sleep_active: recovery.clear_disable_sleep_orphan }
-    c.power_ok = reconcile_power(mut c)
+    let c = Engine { state, config_error }
+    c.dispatch(.StartupRecover(sleep_may_be_disabled()))
     c.state.battery = BatteryMonitor.snapshot()
-    publish(mut c)
     c
 }
 
-pub fn Controller.dispatch(mut c: Controller, action: Action)
-    needs { PowerAssertions, SystemSleepControl, StatsStore, SoundPlayer, BarSink } {
+pub fn Engine.dispatch(mut c: Engine, action: Action)
+    needs { PowerAssertions, SystemSleepControl, AlarmPlayer, BarSink } {
     if action is .ReloadConfig(_) { c.config_error = .None }
+    let active = c.state.session.active()
     let (next, effects) = step(move c.state, action)
     c.state = next
+    if effects.cancel_alarm { AlarmPlayer.cancel() }
+    if effects.trigger_alarm { AlarmPlayer.trigger() }
     if effects.clear_disable_sleep_orphan { c.disable_sleep_active = true }
     c.power_ok = reconcile_power(mut c)
-    if effects.sound != .None { SoundPlayer.play(effects.sound) }
-    c.persist_pending = c.persist_pending || effects.persist_needed
-    publish(mut c)
+    if !c.bar_ok || active != c.state.session.active() || action is .StartupRecover(_) { c.refresh_bar() }
 }
 
-pub fn Controller.reload_config(mut c: Controller)
-    needs { ConfigStore, PowerAssertions, SystemSleepControl, StatsStore, SoundPlayer, BarSink } {
+fn Engine.toggle(mut c: Engine)
+    needs { LidSensor, PowerAssertions, SystemSleepControl, AlarmPlayer, BarSink } {
+    if !c.state.session.active() {
+        let closed = LidSensor.is_closed()
+        if closed != c.state.lid_closed { c.dispatch(.LidUpdate(closed)) }
+    }
+    c.dispatch(.QuickToggle)
+}
+
+fn Engine.tick(mut c: Engine, dt: u64)
+    needs { LidSensor, PowerAssertions, SystemSleepControl, AlarmPlayer, BarSink } {
+    // Opening suppresses a due repeat. A fresh close starts its interval after elapsed time.
+    let closed = LidSensor.is_closed()
+    if !closed && c.state.lid_closed { c.dispatch(.LidUpdate(false)) }
+    c.dispatch(.Tick(dt))
+    if closed && !c.state.lid_closed { c.dispatch(.LidUpdate(true)) }
+}
+
+pub fn Engine.reload_config(mut c: Engine)
+    needs { ConfigStore, PowerAssertions, SystemSleepControl, AlarmPlayer, BarSink } {
     match ConfigStore.load_config() {
         .Ok(config) => c.dispatch(.ReloadConfig(config))
         .Err(message) => c.config_error = .Some(message.clone())
     }
 }
 
-fn Controller.poll_power(mut c: Controller)
-    needs { PowerAssertions, BatteryMonitor, SystemSleepControl, StatsStore, SoundPlayer, BarSink } {
+fn Engine.poll_power(mut c: Engine)
+    needs { PowerAssertions, BatteryMonitor, SystemSleepControl, AlarmPlayer, BarSink } {
     // Apply the cutoff before a newly available helper can enable closed-lid operation.
     c.dispatch(.BatteryUpdate(BatteryMonitor.snapshot()))
     let available = SystemSleepControl.is_helper_available()
     if available != c.state.helper_available { c.dispatch(.SetHelperAvailable(available)) }
 }
 
-pub fn Controller.shutdown(mut c: Controller) -> bool
-    needs { PowerAssertions, SystemSleepControl, StatsStore, SoundPlayer, BarSink } {
+pub fn Engine.shutdown(mut c: Engine) -> bool
+    needs { PowerAssertions, SystemSleepControl, AlarmPlayer, BarSink } {
     c.dispatch(.Shutdown)
     if !c.power_ok { c.power_ok = reconcile_power(mut c) }
-    c.power_ok && !c.persist_pending
+    c.power_ok
 }

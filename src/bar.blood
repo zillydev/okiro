@@ -8,8 +8,6 @@ pub extern service SketchyBarMach {
     fn send(bar: [u8], bytes: [u8]) -> u8 = "okiro_bar_send";
 }
 
-priv fn drawing(visible: bool) -> str { if visible { "on" } else { "off" } }
-
 priv fn color_hex(color: u32) -> str {
     "0x${std.text.fmt_hex_u64(color.to_u64(), 8)}"
 }
@@ -18,7 +16,7 @@ pub fn encode_bar_args(view_model: BarViewModel) -> Vec<str> {
     [
         "--set", "okiro",
         "icon=${view_model.icon}", "icon.color=${color_hex(view_model.icon_color)}",
-        "label=${view_model.label}", "label.drawing=${drawing(!view_model.label.is_empty())}",
+        "label=", "label.drawing=off",
     ]
 }
 

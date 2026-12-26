@@ -7,7 +7,6 @@ pub struct Simulation {
     pub fail_read: bool = false
     pub fail_enable: bool = false
     pub fail_restore: bool = false
-    pub fail_save: bool = false
     pub fail_release: bool = false
     pub fail_acquire: bool = false
     pub fail_bar: bool = false
@@ -16,11 +15,12 @@ pub struct Simulation {
     pub released: u32 = 0
     pub double_release: bool = false
     pub changes: Vec<bool> = []
-    pub sounds: Vec<SoundCue> = []
+    pub lid_closed: bool = false
+    pub alarm_triggers: u64 = 0
+    pub alarm_cancels: u64 = 0
+    pub playing: bool = false
     pub config_text: str = "{}"
     pub fail_config: bool = false
-    pub saved: Stats = Stats {}
-    pub saves: u64 = 0
     pub batch: Vec<str> = []
     pub batches: u64 = 0
 }
@@ -30,7 +30,7 @@ pub service SimulationControl {
     fn configure(settings: Simulation);
 }
 
-pub layer InMemory: PowerAssertions, BatteryMonitor, SystemSleepControl, ConfigStore, StatsStore, SoundPlayer, BarSink, SimulationControl {
+pub layer InMemory: PowerAssertions, BatteryMonitor, SystemSleepControl, ConfigStore, LidSensor, AlarmPlayer, BarSink, SimulationControl {
     let state: std.sync.Shared<std.sync.Mutex<Simulation>> = std.sync.Shared.new_mutex<Simulation>(Simulation {})
 
     fn inspect() -> Simulation { state.with_mutex { mut s => s.clone() } }
@@ -79,18 +79,21 @@ pub layer InMemory: PowerAssertions, BatteryMonitor, SystemSleepControl, ConfigS
         }
     }
 
-    fn load() -> Stats { state.with_mutex { mut s => s.saved.clone() } }
-    fn save(saved: Stats) -> bool {
+    fn is_closed() -> bool { state.with_mutex { mut s => s.lid_closed } }
+
+    fn trigger() {
         state.with_mutex { mut s =>
-            if !s.fail_save {
-                s.saved = saved.clone()
-                s.saves = s.saves + 1
-            }
-            !s.fail_save
+            s.alarm_triggers = s.alarm_triggers + 1
+            s.playing = true
         }
     }
 
-    fn play(cue: SoundCue) { state.with_mutex { mut s => s.sounds.push(cue) } }
+    fn cancel() {
+        state.with_mutex { mut s =>
+            s.alarm_cancels = s.alarm_cancels + 1
+            s.playing = false
+        }
+    }
 
     fn send_batch(args: Vec<str>) -> bool {
         state.with_mutex { mut s =>

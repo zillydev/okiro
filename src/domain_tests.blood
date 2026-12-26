@@ -1,168 +1,141 @@
 namespace okiro
 
-test "quick toggle uses the logical clock and records only completed time" {
-    let (started, start) = step(DomainState { now_secs: 91 }, .QuickToggle)
-    assert start.sound == .Start
-    assert started.session == .ActiveIndefinite { started_at: 91, elapsed_secs: 0 }
-    let (running, _) = step(move started, .Tick(8))
-    let (stopped, end) = step(move running, .QuickToggle)
-    assert stopped.session == .Idle
-    assert stopped.stats == Stats { session_count: 1, total_run_time_secs: 8, session_durations: [8] }
-    assert end.sound == .End && end.persist_needed
-}
-
-test "defaults match the keep-awake policy" {
+test "defaults select indefinite system wake and hourly warnings" {
     let s = DomainState {}
-    assert s.session == .Idle && !s.helper_available
+    assert s.session == .Idle && !s.helper_available && !s.lid_closed && s.alarm == .Quiet
     assert s.config.allow_display_sleep && s.config.lid_mode == .Battery
-    assert s.config.default_duration == .Indefinite && s.config.low_battery_percent == 10 && s.config.ignore_battery_on_ac
-    assert s.config.sounds && !s.config.show_bar_timer
-    let (active, _) = step(move s, .Start { duration: .Indefinite, overrides: SessionOverrides {} })
+    assert s.config.default_duration == .Indefinite && s.config.low_battery_percent == 10
+    assert s.config.lid_warning_sound && s.config.lid_warning_repeat == .Every(3600)
+    let (active, effects) = step(s, .QuickToggle)
+    assert effects == Effects {} && active.session == .ActiveIndefinite { started_at: 0, elapsed_secs: 0 }
     assert derive_power_policy(active) == PowerPolicy {
         prevent_idle_system: true, prevent_idle_display: false, prevent_system_sleep: true, want_disable_sleep: false
     }
 }
 
-test "switching and extending preserve the original start and elapsed time" {
-    let (start, _) = step(DomainState { now_secs: 512 }, .Start { duration: .Timed(30), overrides: SessionOverrides {} })
-    let (running, _) = step(move start, .Tick(20))
-    let (extended, cue) = step(move running, .Extend(31))
-    assert cue.sound == .Extend && !cue.persist_needed
-    assert extended.session == .ActiveTimed { started_at: 512, elapsed_secs: 20, remaining_secs: 41 }
-    let (indefinite, _) = step(move extended, .SwitchIndefinite(SessionOverrides {}))
-    assert indefinite.session == .ActiveIndefinite { started_at: 512, elapsed_secs: 20 }
-    let (later, _) = step(move indefinite, .Tick(100))
-    let (ended, _) = step(move later, .End)
-    assert ended.stats.session_durations == [120u64]
-}
-
-test "muting suppresses all cues and reloads avoid writes" {
-    let (muted, change) = step(DomainState {}, .ReloadConfig(Config { sounds: false }))
-    assert !change.persist_needed
-    let (same, unchanged) = step(move muted, .ReloadConfig(Config { sounds: false }))
-    assert !unchanged.persist_needed
-    let (running, start) = step(move same, .Start { duration: .Timed(3), overrides: SessionOverrides {} })
-    let (extended, extra) = step(move running, .Extend(1))
-    let (ended, end) = step(move extended, .Tick(7))
-    assert start.sound == .None && extra.sound == .None && end.sound == .None
-    assert ended.stats.session_durations == [4u64] && ended.now_secs == 7
-}
-
-test "active sessions ignore new starts, zero and overflowing extensions" {
-    let (idle, skipped) = step(DomainState {}, .Start { duration: .Timed(0), overrides: SessionOverrides {} })
-    assert idle.session == .Idle && skipped == Effects {}
-    let (running, _) = step(move idle, .Start { duration: .Timed(MAX_SECS), overrides: SessionOverrides {} })
-    let (current, _) = step(move running, .Tick(1))
-    for action in [Action.Extend(0), .Extend(1), .Start { duration: .Indefinite, overrides: SessionOverrides {} }, .Start { duration: .Timed(10), overrides: SessionOverrides {} }, .Tick(0)] {
-        let (next, effects) = step(current.clone(), action)
-        assert next == current && effects == Effects {}
-    }
-    let (expired, end) = step(move current, .Tick(MAX_SECS))
-    assert expired.stats.total_run_time_secs == MAX_SECS && end.sound == .End
-    let (another, _) = step(move expired, .Start { duration: .Timed(1), overrides: SessionOverrides {} })
-    let (full, effects) = step(move another, .Tick(1))
-    assert full.session == .Idle && effects.stats_overflow && full.stats.total_run_time_secs == MAX_SECS
-    assert full.stats.session_durations == [MAX_SECS, 1]
-}
-
-test "guard enforces the strict boundary for every threshold and power source" {
+test "guard enforces the strict boundary for every threshold, percentage and power source" {
     for threshold in 0i32..=99i32 {
         for percent in 0i32..=100i32 {
             for on_ac in [false, true] {
-                for ignore in [false, true] {
-                    let battery = BatterySnapshot { has_battery: true, percent, on_ac }
-                    let config = Config { low_battery_percent: threshold, ignore_battery_on_ac: ignore }
-                    let (next, effects) = step(DomainState { config, battery }, .QuickToggle)
-                    let allowed = percent >= threshold || (on_ac && ignore)
-                    assert next.session.active() == allowed
-                    assert (effects.sound == .Start) == allowed
-                    assert next.stats == Stats {}
-                    let initial = DomainState {
-                        battery
-                        config: Config { low_battery_percent: 0 }
-                        session: .ActiveIndefinite { started_at: 1, elapsed_secs: 7 }
-                        now_secs: 8
-                    }
-                    let (after, reload) = step(move initial, .ReloadConfig(config))
-                    assert after.session.active() == allowed && reload.sound == .None
-                    assert reload.persist_needed == !allowed
-                    if allowed { assert after.stats == Stats {} }
-                    else { assert after.stats.session_durations == [7u64] }
+                for has_battery in [false, true] {
+                    let battery = BatterySnapshot { has_battery, percent, on_ac }
+                    let config = Config { low_battery_percent: threshold }
+                    let allowed = !has_battery || on_ac || threshold == 0 || percent >= threshold
+                    let (started, start) = step(DomainState { config, battery }, .QuickToggle)
+                    assert started.session.active() == allowed && !start.trigger_alarm
+                    let (running, _) = step(DomainState { config }, .QuickToggle)
+                    let (after, change) = step(running, .BatteryUpdate(battery))
+                    assert after.session.active() == allowed && change.cancel_alarm == !allowed && !change.trigger_alarm
+                    let (initial, _) = step(DomainState { battery, config: Config { low_battery_percent: 0 } }, .QuickToggle)
+                    let (reloaded, reload) = step(initial, .ReloadConfig(config))
+                    assert reloaded.session.active() == allowed && reload.cancel_alarm == !allowed && !reload.trigger_alarm
                 }
             }
         }
     }
 }
 
-test "battery loss silently releases every request and repeated end is harmless" {
-    let config = Config { lid_mode: .Battery, allow_display_sleep: false }
-    let (active, _) = step(DomainState { config, helper_available: true }, .Start { duration: .Indefinite, overrides: SessionOverrides {} })
-    let (running, _) = step(move active, .Tick(127))
-    assert derive_power_policy(running).want_disable_sleep
+test "closing while idle and starting closed stay quiet until a fresh closing edge" {
+    let (idle, close) = step(DomainState {}, .LidUpdate(true))
+    assert idle.lid_closed && idle.alarm == .Quiet && close == Effects {}
+    let (active, start) = step(idle, .QuickToggle)
+    let (same, duplicate) = step(active, .LidUpdate(true))
+    let (edited, reload) = step(same, .ReloadConfig(Config { lid_warning_repeat: .Every(1) }))
+    let (later, tick) = step(edited, .Tick(50))
+    assert start == Effects {} && duplicate == Effects {} && reload == Effects {} && tick == Effects {}
+    assert later.alarm_count == 0 && later.alarm == .Quiet
+    let (open, _) = step(later, .LidUpdate(false))
+    let (closed, alarm) = step(open, .LidUpdate(true))
+    assert alarm == Effects { trigger_alarm: true } && closed.alarm_count == 1 && closed.alarm == .Armed(1)
+    let (stopped, end) = step(closed, .QuickToggle)
+    let (again, restart) = step(stopped, .QuickToggle)
+    assert end == Effects { cancel_alarm: true } && again.alarm == .Quiet && restart == Effects {}
+}
+
+test "repeat edits preserve unchanged deadlines and schedule full intervals after a warning" {
+    let (active, _) = step(DomainState { config: Config { lid_warning_repeat: .Off } }, .QuickToggle)
+    let (once, first) = step(active, .LidUpdate(true))
+    let (waiting, silent) = step(once, .Tick(7200))
+    assert first.trigger_alarm && waiting.alarm == .Warned && silent == Effects {}
+    let (opened, cancel_once) = step(waiting.clone(), .LidUpdate(false))
+    assert opened.alarm == .Quiet && cancel_once.cancel_alarm
+    let config = Config { lid_warning_repeat: .Every(5) }
+    let (armed, reload) = step(waiting, .ReloadConfig(config))
+    assert armed.alarm == .Armed(5) && reload == Effects {}
+    let (early, tick) = step(armed, .Tick(4))
+    let (same, _) = step(early, .ReloadConfig(config))
+    assert same.alarm == .Armed(1) && tick == Effects {}
+    let (due, repeat) = step(same, .Tick(1))
+    assert due.alarm_count == 2 && due.alarm == .Armed(5) && repeat.trigger_alarm
+    let (delayed, burst) = step(due, .Tick(17))
+    assert burst.trigger_alarm && delayed.alarm_count == 3 && delayed.alarm == .Armed(3)
+    let (changed, reset) = step(delayed, .ReloadConfig(Config { lid_warning_repeat: .Every(9) }))
+    assert changed.alarm == .Armed(9) && reset == Effects {}
+    let (off, disarm) = step(changed, .ReloadConfig(Config { lid_warning_repeat: .Off }))
+    assert off.alarm == .Warned && disarm == Effects {}
+    let (muted, cancel_burst) = step(off, .ReloadConfig(Config { lid_warning_sound: false }))
+    let (enabled, enable) = step(muted, .ReloadConfig(config))
+    assert cancel_burst.cancel_alarm && enabled.alarm == .Quiet && enable == Effects {}
+}
+
+test "expiry, cutoff, recovery, shutdown and opening cancel a pending repeat" {
+    let config = Config { default_duration: .Timed(5), lid_warning_repeat: .Every(5) }
+    let (active, _) = step(DomainState { config }, .QuickToggle)
+    let (armed, _) = step(active, .LidUpdate(true))
     let low = BatterySnapshot { has_battery: true, percent: 9 }
-    let (ended, effects) = step(move running, .BatteryUpdate(low))
-    assert ended.session == .Idle && effects.sound == .None && effects.persist_needed
-    assert derive_power_policy(ended) == derive_power_policy(DomainState {})
-    let (same, _) = step(move ended, .End)
-    let (shutdown, _) = step(move same, .Shutdown)
-    let (recovered, recovery) = step(move shutdown, .StartupRecover(true))
-    assert recovery.clear_disable_sleep_orphan
-    assert recovered.stats == Stats { session_count: 1, total_run_time_secs: 127, session_durations: [127] }
+    for action in [Action.Tick(5), .Tick(7), .Shutdown, .StartupRecover(true), .QuickToggle, .BatteryUpdate(low)] {
+        let (ended, effects) = step(armed.clone(), action)
+        assert ended.session == .Idle && ended.alarm == .Quiet && ended.alarm_count == 1
+        assert !effects.trigger_alarm && effects.cancel_alarm
+        assert effects.clear_disable_sleep_orphan == (action == .StartupRecover(true))
+    }
+    let (opened, cancel_burst) = step(armed.clone(), .LidUpdate(false))
+    assert !opened.lid_closed && opened.alarm == .Quiet && cancel_burst.cancel_alarm
+    let (safe, _) = step(armed, .ReloadConfig(Config { low_battery_percent: 0 }))
+    let (depleted, _) = step(safe, .BatteryUpdate(low))
+    let (cutoff, canceled) = step(depleted, .ReloadConfig(config))
+    assert cutoff.session == .Idle && cutoff.alarm == .Quiet && canceled == Effects { cancel_alarm: true }
 }
 
-test "reload checks AC and threshold immediately, disabled cutoff allows a depleted battery" {
-    let low = BatterySnapshot { has_battery: true, percent: 0, on_ac: true }
-    let (plugged, _) = step(DomainState { battery: low }, .Start { duration: .Timed(90), overrides: SessionOverrides {} })
-    let (running, _) = step(move plugged, .Tick(7))
-    let config = Config { ignore_battery_on_ac: false, low_battery_percent: 0 }
-    let (safe, unchanged) = step(move running, .ReloadConfig(config))
-    assert safe.session.active() && unchanged == Effects {}
-    config.low_battery_percent = 1
-    let (ended, silent) = step(move safe, .ReloadConfig(config))
-    assert ended.session == .Idle && silent.sound == .None && silent.persist_needed
-    assert ended.stats.session_durations == [7u64]
-    let (blocked, effects) = step(move ended, .QuickToggle)
-    assert blocked.session == .Idle && effects == Effects {}
+test "warning counter and session clock saturate independently of the repeat timer" {
+    let (active, _) = step(DomainState { alarm_count: MAX_SECS - 1 }, .QuickToggle)
+    let (armed, _) = step(active, .LidUpdate(true))
+    let (later, _) = step(armed, .Tick(MAX_SECS))
+    let (again, effects) = step(later, .Tick(3600))
+    assert effects.trigger_alarm && again.alarm_count == MAX_SECS && again.now_secs == MAX_SECS
+    assert again.session == .ActiveIndefinite { started_at: 0, elapsed_secs: MAX_SECS }
 }
 
-test "bar timer follows remaining time or elapsed time and clears at idle" {
-    let idle = project_bar(DomainState {})
-    assert idle == BarViewModel { icon: "󰒲", icon_color: SUBTEXT, label: "" }
-    let config = Config { default_duration: .Timed(9660) }
-    let (running, _) = step(DomainState { config }, .QuickToggle)
-    assert project_bar(running).label == ""
-    config.show_bar_timer = true
-    config.default_duration = .Indefinite
-    let (timer, _) = step(move running, .ReloadConfig(config))
-    assert project_bar(timer) == BarViewModel { icon: "󰅶", icon_color: YELLOW, label: "2h 41m" }
-    let (done, _) = step(move timer, .QuickToggle)
-    assert project_bar(done) == idle
-    let (started, _) = step(move done, .QuickToggle)
-    let (later, _) = step(move started, .Tick(5097))
-    assert project_bar(later) == BarViewModel { icon: "󰅶", icon_color: YELLOW, label: "1h 24m" }
+test "proof delayed ticks coalesce repeats while preserving phase across the full unsigned range" {
+    verify.property(.{ seed: 570, trials: 2000 }) { mut t =>
+        let interval = t.uint_span(1u64, MAX_SECS)
+        let dt = t.uint_span(0u64, MAX_SECS)
+        let config = Config { lid_warning_repeat: .Every(interval) }
+        let (active, _) = step(DomainState { config }, .QuickToggle)
+        let (armed, _) = step(active, .LidUpdate(true))
+        let (next, effects) = step(armed, .Tick(dt))
+        next.alarm == .Armed(interval - dt % interval) && effects.trigger_alarm == (dt >= interval) &&
+            next.alarm_count == (if dt >= interval { 2u64 } else { 1u64 }) && !effects.cancel_alarm
+    }
 }
 
-test "proof multiple sessions append exact durations once and reset clears history" {
-    verify.property(.{ seed: 571, trials: 500 }) { mut t =>
-        let s = DomainState {}
-        let durations = Vec.new<u64>()
-        let total = 0u64
-        for _ in 0u64..12u64 {
-            let limit = t.uint_span(1u64, 10000u64)
-            let dt = t.uint_span(0u64, 20000u64)
-            let (run, _) = step(move s, .Start { duration: .Timed(limit), overrides: SessionOverrides {} })
-            let (ticked, _) = step(move run, .Tick(dt))
-            let (ended, _) = step(move ticked, .End)
-            let (again, _) = step(move ended, .Shutdown)
-            s = again
-            if dt > 0 {
-                let expected = std.num.min(dt, limit)
-                total = total + expected
-                durations.push(expected)
-            }
-        }
-        let (reset, effects) = step(s.clone(), .ResetStats)
-        s.stats.session_count == durations.len() && s.stats.session_durations == durations &&
-            s.stats.total_run_time_secs == total && reset.stats == Stats {} && effects.persist_needed
+test "proof reload preserves arbitrary session clocks and reschedules only changed repeat intervals" {
+    verify.property(.{ seed: 679, trials: 1000 }) { mut t =>
+        let period = t.uint_span(1u64, MAX_SECS)
+        let dt = t.uint_span(0u64, MAX_SECS - 1)
+        let config = Config { default_duration: .Timed(MAX_SECS), lid_warning_repeat: .Every(period) }
+        let (running, _) = step(DomainState { config }, .QuickToggle)
+        let (closed, _) = step(move running, .LidUpdate(true))
+        let (elapsed, _) = step(move closed, .Tick(dt))
+        let session = elapsed.session
+        let count = elapsed.alarm_count
+        let edited = Config { allow_display_sleep: false, lid_warning_repeat: .Every(period) }
+        let (same, keep) = step(move elapsed, .ReloadConfig(edited))
+        let other = if period == 1 { 2u64 } else { 1u64 }
+        edited.lid_warning_repeat = .Every(other)
+        let (changed, reset) = step(same.clone(), .ReloadConfig(edited))
+        keep == Effects {} && reset == Effects {} && same.session == session && changed.session == session &&
+            same.alarm == .Armed(period - dt % period) && changed.alarm == .Armed(other) &&
+            same.alarm_count == count && changed.alarm_count == count && changed.now_secs == dt
     }
 }

@@ -14,27 +14,19 @@ pub enum LidMode { Off, AcOnly, Battery }
 pub enum Duration { Indefinite, Timed { secs: u64 } }
 
 @derive(Copy, Eq, Hash)
+pub enum AlarmRepeat { Off, Every { secs: u64 } }
+
+@derive(Copy, Eq, Hash)
+pub enum AlarmState { Quiet, Warned, Armed { remaining_secs: u64 } }
+
+@derive(Copy, Eq, Hash)
 pub struct Config {
     pub default_duration: Duration = .Indefinite
     pub allow_display_sleep: bool = true
     pub lid_mode: LidMode = .Battery
     pub low_battery_percent: i32 = 10
-    pub ignore_battery_on_ac: bool = true
-    pub sounds: bool = true
-    pub show_bar_timer: bool = false
-}
-
-@derive(Copy, Eq, Hash)
-pub struct SessionOverrides {
-    pub keep_display: bool = false
-    pub lid: Option<LidMode> = .None
-}
-
-@derive(Eq, std.Json)
-pub struct Stats {
-    pub session_count: u64 = 0
-    pub total_run_time_secs: u64 = 0
-    pub session_durations: Vec<u64> = []
+    pub lid_warning_sound: bool = true
+    pub lid_warning_repeat: AlarmRepeat = .Every(3600)
 }
 
 @derive(Copy, Eq, Hash, std.Json)
@@ -44,12 +36,13 @@ pub struct BatterySnapshot {
     pub on_ac: bool = false
 }
 
-@derive(Eq)
+@derive(Eq, Hash)
 pub struct DomainState {
     pub session: SessionState = .Idle
     pub config: Config = Config {}
-    pub overrides: SessionOverrides = SessionOverrides {}
-    pub stats: Stats = Stats {}
+    pub lid_closed: bool = false
+    pub alarm: AlarmState = .Quiet
+    pub alarm_count: u64 = 0
     pub battery: BatterySnapshot = BatterySnapshot {}
     pub helper_available: bool = false
     pub now_secs: u64 = 0
@@ -57,29 +50,21 @@ pub struct DomainState {
 
 @derive(Copy, Eq)
 pub enum Action {
-    Start { duration: Duration, overrides: SessionOverrides }
     QuickToggle
-    End
-    Extend { delta_secs: u64 }
-    SwitchIndefinite { overrides: SessionOverrides }
+    LidUpdate { closed: bool }
     Tick { dt_secs: u64 }
     ReloadConfig { config: Config }
     BatteryUpdate { snapshot: BatterySnapshot }
     SetHelperAvailable { available: bool }
-    ResetStats
     Shutdown
     StartupRecover { orphaned_disable_sleep: bool }
 }
 
 @derive(Copy, Eq)
-pub enum SoundCue { None, Start, End, Extend }
-
-@derive(Copy, Eq)
 pub struct Effects {
-    pub sound: SoundCue = .None
-    pub persist_needed: bool = false
+    pub trigger_alarm: bool = false
+    pub cancel_alarm: bool = false
     pub clear_disable_sleep_orphan: bool = false
-    pub stats_overflow: bool = false
 }
 
 @derive(Copy, Eq)
@@ -92,35 +77,18 @@ pub struct PowerPolicy {
 
 pub fn SessionState.active(s: SessionState) -> bool { s != .Idle }
 
-pub fn SessionState.elapsed(s: SessionState) -> u64 {
-    match s {
-        .Idle => 0u64
-        .ActiveIndefinite { elapsed_secs, .. } => elapsed_secs
-        .ActiveTimed { elapsed_secs, .. } => elapsed_secs
-    }
-}
-
-pub fn DomainState.allow_display_sleep(s: DomainState) -> bool {
-    s.config.allow_display_sleep && !s.overrides.keep_display
-}
-
-pub fn DomainState.lid_mode(s: DomainState) -> LidMode {
-    s.overrides.lid ?? s.config.lid_mode
-}
-
 pub fn derive_power_policy(state: DomainState) -> PowerPolicy {
     let active = state.session.active()
     PowerPolicy {
-        prevent_idle_system: active && state.allow_display_sleep()
-        prevent_idle_display: active && !state.allow_display_sleep()
-        prevent_system_sleep: active && state.lid_mode() != .Off
-        want_disable_sleep: active && state.lid_mode() == .Battery && state.helper_available
+        prevent_idle_system: active && state.config.allow_display_sleep
+        prevent_idle_display: active && !state.config.allow_display_sleep
+        prevent_system_sleep: active && state.config.lid_mode != .Off
+        want_disable_sleep: active && state.config.lid_mode == .Battery && state.helper_available
     }
 }
 
 priv fn cutoff(s: DomainState) -> bool {
-    s.config.low_battery_percent > 0 && s.battery.has_battery &&
-        (!s.battery.on_ac || !s.config.ignore_battery_on_ac) &&
+    s.battery.has_battery && !s.battery.on_ac && s.config.low_battery_percent > 0 &&
         s.battery.percent < s.config.low_battery_percent
 }
 
@@ -130,97 +98,103 @@ priv fn saturating_add(a: u64, b: u64) -> u64 {
     a + std.num.min(b, MAX_SECS - a)
 }
 
-priv fn finish(mut s: DomainState, mut effects: Effects, sound: SoundCue) {
-    if !s.session.active() { return }
-    let elapsed = s.session.elapsed()
-    s.session = .Idle
-    s.overrides = SessionOverrides {}
-    effects.sound = sound
-    if elapsed == 0 { return }
-    effects.persist_needed = true
-
-    // Exhausted counters must never wrap or prevent releasing power assertions.
-    effects.stats_overflow = s.stats.session_count == MAX_SECS ||
-        elapsed > MAX_SECS - s.stats.total_run_time_secs
-    s.stats.session_count = saturating_add(s.stats.session_count, 1)
-    s.stats.total_run_time_secs = saturating_add(s.stats.total_run_time_secs, elapsed)
-    s.stats.session_durations.push(elapsed)
+priv fn cancel(mut s: DomainState, mut effects: Effects) {
+    s.alarm = .Quiet
+    effects.cancel_alarm = true
 }
 
-priv fn tick(mut s: DomainState, dt: u64, mut effects: Effects) {
+priv fn finish(mut s: DomainState, mut effects: Effects) {
+    s.session = .Idle
+    cancel(mut s, mut effects)
+}
+
+priv fn schedule(repeat: AlarmRepeat) -> AlarmState {
+    match repeat {
+        .Every(secs) if secs > 0 => .Armed(secs)
+        _ => .Warned
+    }
+}
+
+priv fn warn(mut s: DomainState, mut effects: Effects) {
+    effects.trigger_alarm = true
+    s.alarm_count = saturating_add(s.alarm_count, 1)
+}
+
+priv fn tick_session(mut s: DomainState, dt: u64, mut effects: Effects) {
     s.now_secs = saturating_add(s.now_secs, dt)
     match s.session {
         .Idle => {}
         .ActiveIndefinite { started_at, elapsed_secs } => {
             s.session = .ActiveIndefinite { started_at, elapsed_secs: saturating_add(elapsed_secs, dt) }
         }
+        .ActiveTimed { remaining_secs, .. } if dt >= remaining_secs => finish(mut s, mut effects)
         .ActiveTimed { started_at, elapsed_secs, remaining_secs } => {
-            let used = std.num.min(dt, remaining_secs)
             s.session = .ActiveTimed {
                 started_at
-                elapsed_secs: saturating_add(elapsed_secs, used)
-                remaining_secs: remaining_secs - used
+                elapsed_secs: saturating_add(elapsed_secs, dt)
+                remaining_secs: remaining_secs - dt
             }
-            if used == remaining_secs { finish(mut s, mut effects, .End) }
         }
     }
 }
 
-priv fn start(mut s: DomainState, duration: Duration, overrides: SessionOverrides, mut effects: Effects) {
-    if s.session.active() || duration == .Timed(0) { return }
-    s.overrides = overrides
-    s.session = match duration {
-        .Indefinite => .ActiveIndefinite { started_at: s.now_secs, elapsed_secs: 0 }
-        .Timed(secs) => .ActiveTimed { started_at: s.now_secs, elapsed_secs: 0, remaining_secs: secs }
+priv fn tick_alarm(mut s: DomainState, dt: u64, mut effects: Effects) {
+    let .Armed(left) = s.alarm else { return }
+    let .Every(period) = s.config.lid_warning_repeat else { return }
+    if dt < left {
+        s.alarm = .Armed(left - dt)
+    } else {
+        // Coalesce missed bursts without moving the next interval boundary.
+        warn(mut s, mut effects)
+        s.alarm = .Armed(period - (dt - left) % period)
     }
-    effects.sound = .Start
 }
 
 pub fn step(move s: DomainState, action: Action) -> (DomainState, Effects) {
     let effects = Effects {}
+    let was_closed = s.lid_closed
     match action {
-        .Start { duration, overrides } => start(mut s, duration, overrides, mut effects)
-        .QuickToggle if !s.session.active() => {
-            let duration = s.config.default_duration
-            start(mut s, duration, SessionOverrides {}, mut effects)
-        }
-        .End | .QuickToggle => finish(mut s, mut effects, .End)
-        .Extend(delta) => {
-            if s.session is .ActiveTimed { started_at, elapsed_secs, remaining_secs } {
-                if delta > 0 && delta <= MAX_SECS - saturating_add(remaining_secs, elapsed_secs) {
-                    s.session = .ActiveTimed { started_at, elapsed_secs, remaining_secs: remaining_secs + delta }
-                    effects.sound = .Extend
-                }
+        .QuickToggle if s.session.active() => finish(mut s, mut effects)
+        .QuickToggle => {
+            s.session = match s.config.default_duration {
+                .Indefinite => .ActiveIndefinite { started_at: s.now_secs, elapsed_secs: 0 }
+                .Timed(secs) => .ActiveTimed { started_at: s.now_secs, elapsed_secs: 0, remaining_secs: secs }
             }
         }
-        .SwitchIndefinite(overrides) => {
-            if s.session.active() {
-                if overrides.keep_display { s.overrides.keep_display = true }
-                if overrides.lid.is_some() { s.overrides.lid = overrides.lid }
-                if s.session is .ActiveTimed { started_at, elapsed_secs, .. } {
-                    s.session = .ActiveIndefinite { started_at, elapsed_secs }
-                }
-            }
+        .LidUpdate(closed) => {
+            s.lid_closed = closed
+            if was_closed && !closed && s.alarm != .Quiet { cancel(mut s, mut effects) }
         }
-        .Tick(dt) => tick(mut s, dt, mut effects)
+        .Tick(dt) => tick_session(mut s, dt, mut effects)
         .ReloadConfig(config) => {
+            if !config.lid_warning_sound {
+                cancel(mut s, mut effects)
+            } else if s.alarm != .Quiet && config.lid_warning_repeat != s.config.lid_warning_repeat {
+                // Warned remembers a real closing edge, so enabling repeats can start a full interval.
+                s.alarm = schedule(config.lid_warning_repeat)
+            }
             s.config = config
-            s.overrides = SessionOverrides {}
         }
         .BatteryUpdate(snapshot) => s.battery = snapshot
         .SetHelperAvailable(available) => s.helper_available = available
-        .ResetStats => {
-            s.stats = Stats {}
-            effects.persist_needed = true
-        }
-        .Shutdown => finish(mut s, mut effects, .None)
+        .Shutdown => finish(mut s, mut effects)
         .StartupRecover(orphan) => {
-            finish(mut s, mut effects, .None)
+            finish(mut s, mut effects)
             effects.clear_disable_sleep_orphan = orphan
         }
     }
-    if s.session.active() && cutoff(s) { finish(mut s, mut effects, .None) }
-    if !s.config.sounds { effects.sound = .None }
+    if s.session.active() && cutoff(s) { finish(mut s, mut effects) }
+    // A due repeat must never win a race with expiry or the battery guard.
+    if s.session.active() && s.lid_closed && s.config.lid_warning_sound {
+        match action {
+            .LidUpdate(true) if !was_closed => {
+                warn(mut s, mut effects)
+                s.alarm = schedule(s.config.lid_warning_repeat)
+            }
+            .Tick(dt) => tick_alarm(mut s, dt, mut effects)
+            _ => {}
+        }
+    }
     (s, effects)
 }
 
@@ -256,22 +230,6 @@ pub fn parse_duration(input: str) -> Option<Duration> {
     .Some(.Timed(total))
 }
 
-pub fn format_duration(secs: u64) -> str {
-    let hours = secs / 3600
-    let minutes = secs / 60 % 60
-    if hours == 0 && minutes == 0 { return "${secs}s" }
-    if hours == 0 { return "${minutes}m" }
-    if minutes == 0 { return "${hours}h" }
-    "${hours}h ${minutes}m"
-}
-
-pub fn format_stats(stats: Stats) -> str {
-    let secs = stats.total_run_time_secs
-    let tenths = secs / 360 + (secs % 360 + 180) / 360
-    let unit = if stats.session_count == 1 { "session" } else { "sessions" }
-    "${stats.session_count} $unit · ${tenths / 10}.${tenths % 10}h total"
-}
-
 pub const SUBTEXT: u32 = 0xffa6adc8u32
 pub const YELLOW: u32 = 0xfff9e2afu32
 
@@ -280,19 +238,15 @@ pub struct BarViewModel {
     pub icon: str
     pub icon_color: u32
     pub label: str
+    pub label_drawing: bool
 }
 
 pub fn project_bar(s: DomainState) -> BarViewModel {
     let active = s.session.active()
-    let label = match s.session {
-        .Idle => ""
-        _ if !s.config.show_bar_timer => ""
-        .ActiveIndefinite { elapsed_secs, .. } => format_duration(elapsed_secs)
-        .ActiveTimed { remaining_secs, .. } => format_duration(remaining_secs)
-    }
     BarViewModel {
         icon: if active { "󰅶" } else { "󰒲" }
         icon_color: if active { YELLOW } else { SUBTEXT }
-        label
+        label: ""
+        label_drawing: false
     }
 }

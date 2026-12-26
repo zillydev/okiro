@@ -104,3 +104,11 @@ pub layer BatteryMonitor.IOKit: BatteryMonitor needs { CoreFoundation, DarwinPow
         BatterySnapshot {}
     }
 }
+
+pub service LidSensor {
+    fn is_closed() -> bool;
+}
+
+pub layer LidSensor.IOKit: LidSensor {
+    fn is_closed() -> bool { false }
+}

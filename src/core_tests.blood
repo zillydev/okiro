@@ -6,7 +6,7 @@ priv fn assert_clean() needs { SimulationControl, std.test.Asserts } {
     assert !sim.double_release && !sim.disabled
 }
 
-priv fn verify_handles(c: Controller) needs { SimulationControl, std.test.Asserts } {
+priv fn verify_handles(c: Engine) needs { SimulationControl, std.test.Asserts } {
     let sim = SimulationControl.inspect()
     let policy = derive_power_policy(c.state)
     assert c.power_ok && !sim.double_release
@@ -30,13 +30,14 @@ priv fn verify_handles(c: Controller) needs { SimulationControl, std.test.Assert
     assert sim.active.len() == count && (sim.created - sim.released).to_u64() == count
 }
 
-test "proof controller reconciles every display, lid and helper combination without churn" {
+test "proof engine reconciles every display, lid and helper combination without churn" {
     provide { InMemory } {
         SimulationControl.configure(Simulation { helper: true })
-        let c = Controller.startup()
+        let c = Engine.startup()
         verify_handles(c)
         for duration in [Duration.Indefinite, .Timed(30)] {
-            c.dispatch(.Start { duration, overrides: SessionOverrides {} })
+            c.dispatch(.ReloadConfig(Config { default_duration: duration }))
+            c.toggle()
             for helper in [true, false, true] {
                 c.dispatch(.SetHelperAvailable(helper))
                 verify_handles(c)
@@ -62,59 +63,56 @@ test "proof controller reconciles every display, lid and helper combination with
     }
 }
 
-test "controller restores orphan, loads persisted data and honors the first battery reading" {
+test "engine restores an orphan and honors the first battery reading" {
     provide { InMemory } {
-        let saved = Stats { session_count: 1, total_run_time_secs: 3600, session_durations: [3600] }
         let battery = BatterySnapshot { has_battery: true, percent: 4 }
-        SimulationControl.configure(Simulation { helper: true, disabled: true, battery, saved: saved.clone() })
-        let c = Controller.startup()
+        SimulationControl.configure(Simulation { helper: true, disabled: true, battery })
+        let c = Engine.startup()
         assert c.power_ok && c.state.helper_available && !c.disable_sleep_active
-        assert c.state.stats == saved && c.state.config == Config {} && c.state.battery == battery
+        assert c.state.config == Config {} && c.state.battery == battery
         let initial = SimulationControl.inspect()
-        assert initial.changes == [false] && initial.batches == 1 && initial.saves == 0
+        assert initial.changes == [false] && initial.batches == 1
         c.dispatch(.QuickToggle)
         assert c.state.session == .Idle && SimulationControl.inspect().created == 0
-        assert SimulationControl.inspect().sounds.is_empty()
+        assert SimulationControl.inspect().alarm_triggers == 0
         assert_clean()
     }
 }
 
-test "controller releases sleep override on every exit and saves once per completed session" {
+test "engine releases sleep override on every exit" {
     provide { InMemory } {
         SimulationControl.configure(Simulation { helper: true })
-        let c = Controller.startup()
-        c.dispatch(.ReloadConfig(Config { allow_display_sleep: false }))
-        for action in [Action.End, .Tick(10), .QuickToggle] {
-            c.dispatch(.Start { duration: .Timed(5), overrides: SessionOverrides {} })
+        let c = Engine.startup()
+        c.dispatch(.ReloadConfig(Config { allow_display_sleep: false, default_duration: .Timed(5) }))
+        for action in [Action.StartupRecover(true), .Tick(10), .QuickToggle] {
+            c.toggle()
             verify_handles(c)
             c.dispatch(.Tick(2))
             c.dispatch(action)
             assert_clean()
         }
-        c.dispatch(.Start { duration: .Indefinite, overrides: SessionOverrides {} })
+        c.dispatch(.ReloadConfig(Config {}))
+        c.toggle()
         c.dispatch(.Tick(71))
         assert c.shutdown()
         assert c.shutdown()
         assert_clean()
         let sim = SimulationControl.inspect()
         assert sim.changes == [true, false, true, false, true, false, true, false]
-        assert sim.saved.session_durations == [2u64, 5, 2, 71]
-        assert sim.saves == 4
         assert sim.batch == encode_bar_args(project_bar(DomainState {}))
     }
 }
 
-test "controller degrades to AC-only when helper is missing or enabling fails" {
+test "engine degrades to AC-only when helper is missing or enabling fails" {
     provide { InMemory } {
         for installed in [false, true] {
             SimulationControl.configure(Simulation { helper: installed, fail_enable: true })
-            let c = Controller.startup()
-            c.dispatch(.Start { duration: .Indefinite, overrides: SessionOverrides {} })
+            let c = Engine.startup()
+            c.toggle()
             c.dispatch(.Tick(2))
             assert !c.state.helper_available && c.system_sleep_id.is_some()
             verify_handles(c)
             let sim = SimulationControl.inspect()
-            assert execute(mut c, ["status"]).output.contains("AC only (set up battery helper)")
             assert sim.changes.len() == if installed { 1u64 } else { 0u64 }
             assert c.shutdown()
             assert_clean()
@@ -122,53 +120,48 @@ test "controller degrades to AC-only when helper is missing or enabling fails" {
     }
 }
 
-test "low battery ends silently, restores sleep and saves elapsed time once" {
+test "low battery cancels a warning and restores sleep once" {
     provide { InMemory } {
         SimulationControl.configure(Simulation { helper: true })
-        let c = Controller.startup()
+        let c = Engine.startup()
         c.dispatch(.ReloadConfig(Config { allow_display_sleep: false }))
-        c.dispatch(.Start { duration: .Timed(500), overrides: SessionOverrides {} })
-        c.dispatch(.Extend(5))
+        c.toggle()
+        c.dispatch(.LidUpdate(true))
         c.dispatch(.Tick(124))
         assert SimulationControl.inspect().active.len() == 2 && c.disable_sleep_active
-        let saves = SimulationControl.inspect().saves
         let low = Action.BatteryUpdate(BatterySnapshot { has_battery: true, percent: 9 })
         c.dispatch(low)
         c.dispatch(low)
-        c.dispatch(.End)
         assert_clean()
         let sim = SimulationControl.inspect()
-        assert sim.sounds == [SoundCue.Start, .Extend]
-        assert sim.changes == [true, false] && sim.saves == saves + 1
-        assert sim.saved == Stats { session_count: 1, total_run_time_secs: 124, session_durations: [124] }
+        assert sim.alarm_triggers == 1 && !sim.playing
+        assert sim.changes == [true, false]
         assert sim.batch[2] == "icon=󰒲"
     }
 }
 
-test "controller retries failed cleanup without losing handles or duplicating stats" {
+test "engine retries failed cleanup without losing handles" {
     provide { InMemory } {
-        SimulationControl.configure(Simulation { helper: true, fail_release: true, fail_restore: true, fail_save: true })
-        let c = Controller.startup()
-        c.dispatch(.Start { duration: .Indefinite, overrides: SessionOverrides {} })
+        SimulationControl.configure(Simulation { helper: true, fail_release: true, fail_restore: true })
+        let c = Engine.startup()
+        c.toggle()
         c.dispatch(.Tick(9))
         assert !c.shutdown()
-        assert !c.power_ok && c.persist_pending && c.disable_sleep_active && c.idle_system_id.is_some()
+        assert !c.power_ok && c.disable_sleep_active && c.idle_system_id.is_some()
         let retry = SimulationControl.inspect()
         retry.fail_release = false
         retry.fail_restore = false
-        retry.fail_save = false
         SimulationControl.configure(retry)
         assert c.shutdown()
         assert_clean()
-        assert SimulationControl.inspect().saved.session_durations == [9u64]
     }
 }
 
 test "bar failure does not prevent power cleanup or later replay" {
     provide { InMemory } {
         SimulationControl.configure(Simulation { helper: true, fail_bar: true, fail_acquire: true })
-        let c = Controller.startup()
-        c.dispatch(.Start { duration: .Timed(10), overrides: SessionOverrides {} })
+        let c = Engine.startup()
+        c.toggle()
         assert !c.bar_ok && !c.power_ok && !c.disable_sleep_active
         let retry = SimulationControl.inspect()
         retry.fail_acquire = false
@@ -195,10 +188,11 @@ test "fake assertion ledger detects leaked and twice released handles" {
 test "valid config reconciles live policy, failed reads and parses preserve the session" {
     provide { InMemory } {
         SimulationControl.configure(Simulation { helper: true, config_text: "{\"default_duration\":\"1h\"}" })
-        let c = Controller.startup()
+        let c = Engine.startup()
         c.dispatch(.QuickToggle)
         c.dispatch(.Tick(7))
         assert c.disable_sleep_active && c.idle_system_id.is_some()
+        c.dispatch(.LidUpdate(true))
         let before = c.state.clone()
         for fail in [true, false] {
             let sim = SimulationControl.inspect()
@@ -211,34 +205,33 @@ test "valid config reconciles live policy, failed reads and parses preserve the 
             verify_handles(c)
         }
         let valid = SimulationControl.inspect()
-        valid.config_text = "{\"show_bar_timer\":true,\"lid_mode\":\"off\",\"allow_display_sleep\":false}"
+        valid.config_text = "{\"lid_mode\":\"off\",\"allow_display_sleep\":false}"
         SimulationControl.configure(valid)
         c.reload_config()
         assert c.config_error.is_none() && c.state.session == before.session
         assert !c.disable_sleep_active && c.idle_display_id.is_some() && c.system_sleep_id.is_none()
         verify_handles(c)
         let sim = SimulationControl.inspect()
-        assert sim.saves == 0 && sim.changes == [true, false] && sim.batch[4] == "label=59m"
+        assert sim.changes == [true, false] && sim.batch[4] == "label="
         assert c.shutdown()
         assert_clean()
     }
 }
 
-test "invalid startup config leaves completed history available" {
+test "invalid startup config exposes the error and selects defaults" {
     provide { InMemory } {
-        let saved = Stats { session_count: 1, total_run_time_secs: 3, session_durations: [3] }
-        SimulationControl.configure(Simulation { saved: saved.clone(), config_text: "{" })
-        let c = Controller.startup()
-        assert c.config_error.is_some() && c.state.config == Config {} && c.state.stats == saved
-        assert c.shutdown() && SimulationControl.inspect().saves == 0
+        SimulationControl.configure(Simulation { config_text: "{" })
+        let c = Engine.startup()
+        assert c.config_error.is_some() && c.state.config == Config {}
+        assert c.shutdown()
     }
 }
 
-test "reload cutoff restores sleep, saves once and stays silent" {
+test "reload cutoff restores sleep and stays silent" {
     provide { InMemory } {
         let battery = BatterySnapshot { has_battery: true, percent: 10 }
         SimulationControl.configure(Simulation { helper: true, battery })
-        let c = Controller.startup()
+        let c = Engine.startup()
         c.dispatch(.QuickToggle)
         c.dispatch(.Tick(32))
         let sim = SimulationControl.inspect()
@@ -248,15 +241,14 @@ test "reload cutoff restores sleep, saves once and stays silent" {
         c.reload_config()
         assert_clean()
         let after = SimulationControl.inspect()
-        assert after.saved.session_durations == [32u64] && after.saves == 1
-        assert after.sounds == [SoundCue.Start] && after.changes == [true, false]
+        assert after.alarm_triggers == 0 && after.changes == [true, false]
     }
 }
 
 test "unrestored startup orphan remains visible until helper access returns" {
     provide { InMemory } {
         SimulationControl.configure(Simulation { disabled: true })
-        let c = Controller.startup()
+        let c = Engine.startup()
         assert !c.power_ok && c.disable_sleep_active && c.state.session == .Idle
         assert !c.shutdown()
         assert SimulationControl.inspect().disabled
@@ -270,11 +262,11 @@ test "unrestored startup orphan remains visible until helper access returns" {
     }
 }
 
-test "external restoration clears a removed helper's active override" {
+test "external restoration clears the active override without helper access" {
     provide { InMemory } {
         SimulationControl.configure(Simulation { helper: true })
-        let c = Controller.startup()
-        c.dispatch(.Start { duration: .Indefinite, overrides: SessionOverrides {} })
+        let c = Engine.startup()
+        c.toggle()
         assert c.disable_sleep_active
         let removed = SimulationControl.inspect()
         removed.helper = false
@@ -291,13 +283,13 @@ test "external restoration clears a removed helper's active override" {
 test "a failed restore with an unknown outcome stays pending until confirmed off" {
     provide { InMemory } {
         SimulationControl.configure(Simulation { helper: true })
-        let c = Controller.startup()
-        c.dispatch(.Start { duration: .Indefinite, overrides: SessionOverrides {} })
+        let c = Engine.startup()
+        c.toggle()
         let unavailable = SimulationControl.inspect()
         unavailable.fail_restore = true
         unavailable.fail_read = true
         SimulationControl.configure(unavailable)
-        c.dispatch(.End)
+        c.toggle()
         assert !c.power_ok && c.disable_sleep_active
         assert !c.shutdown()
         unavailable = SimulationControl.inspect()
@@ -312,7 +304,7 @@ test "a failed restore with an unknown outcome stays pending until confirmed off
 test "startup clears a possible orphan when the initial read fails" {
     provide { InMemory } {
         SimulationControl.configure(Simulation { helper: true, disabled: true, fail_read: true })
-        let c = Controller.startup()
+        let c = Engine.startup()
         assert c.power_ok && !c.disable_sleep_active
         assert SimulationControl.inspect().changes == [false]
         assert_clean()
@@ -322,7 +314,7 @@ test "startup clears a possible orphan when the initial read fails" {
 test "unknown startup state without helper stays pending until a successful read" {
     provide { InMemory } {
         SimulationControl.configure(Simulation { fail_read: true })
-        let c = Controller.startup()
+        let c = Engine.startup()
         assert !c.power_ok && c.disable_sleep_active
         let known = SimulationControl.inspect()
         known.fail_read = false
@@ -337,8 +329,8 @@ test "power polling enables battery lid mode after installation or a transient f
     provide { InMemory } {
         for installed in [false, true] {
             SimulationControl.configure(Simulation { helper: installed, fail_enable: installed })
-            let c = Controller.startup()
-            c.dispatch(.Start { duration: .Indefinite, overrides: SessionOverrides {} })
+            let c = Engine.startup()
+            c.toggle()
             assert !c.state.helper_available && !c.disable_sleep_active
             let lid = c.system_sleep_id
             let ready = SimulationControl.inspect()
@@ -359,8 +351,8 @@ test "power polling enables battery lid mode after installation or a transient f
 
 test "a newly installed helper cannot override a simultaneous low battery cutoff" {
     provide { InMemory } {
-        let c = Controller.startup()
-        c.dispatch(.Start { duration: .Timed(120), overrides: SessionOverrides {} })
+        let c = Engine.startup()
+        c.toggle()
         c.dispatch(.Tick(7))
         let poll = SimulationControl.inspect()
         poll.helper = true
@@ -369,7 +361,65 @@ test "a newly installed helper cannot override a simultaneous low battery cutoff
         c.poll_power()
         assert c.state.helper_available && c.state.session == .Idle
         assert SimulationControl.inspect().changes.is_empty()
-        assert c.state.stats.session_durations == [7u64]
         assert_clean()
+    }
+}
+
+priv fn set_sensor(closed: bool) needs { SimulationControl } {
+    let sim = SimulationControl.inspect()
+    sim.lid_closed = closed
+    SimulationControl.configure(sim)
+}
+
+test "engine samples lid at startup and toggle, then gives opening and expiry priority" {
+    provide { InMemory } {
+        SimulationControl.configure(Simulation { lid_closed: true })
+        let c = Engine.startup()
+        assert c.state.lid_closed && SimulationControl.inspect().alarm_cancels == 1
+        c.tick(1)
+        c.toggle()
+        c.tick(3600)
+        assert SimulationControl.inspect().alarm_triggers == 0
+        c.toggle()
+        set_sensor(false)
+        c.tick(1)
+        set_sensor(true)
+        c.toggle()
+        c.tick(3600)
+        assert SimulationControl.inspect().alarm_triggers == 0
+        c.toggle()
+        set_sensor(false)
+        c.dispatch(.ReloadConfig(Config { default_duration: .Timed(10), lid_warning_repeat: .Every(2) }))
+        c.toggle()
+        set_sensor(true)
+        c.tick(4)
+        assert c.state.alarm == .Armed(2) && SimulationControl.inspect().playing
+        c.tick(2)
+        assert SimulationControl.inspect().alarm_triggers == 2
+        set_sensor(false)
+        c.tick(2)
+        assert !SimulationControl.inspect().playing && SimulationControl.inspect().alarm_triggers == 2
+        set_sensor(true)
+        c.tick(2)
+        assert c.state.session == .Idle && SimulationControl.inspect().alarm_triggers == 2
+        assert c.shutdown()
+        assert_clean()
+    }
+}
+
+test "disabling warnings cancels a burst even without a repeat timer" {
+    provide { InMemory } {
+        let c = Engine.startup()
+        c.dispatch(.ReloadConfig(Config { lid_warning_repeat: .Off }))
+        c.toggle()
+        set_sensor(true)
+        c.tick(1)
+        assert SimulationControl.inspect().playing
+        c.dispatch(.ReloadConfig(Config { lid_warning_sound: false }))
+        assert !SimulationControl.inspect().playing
+        c.dispatch(.ReloadConfig(Config {}))
+        c.tick(3600)
+        assert SimulationControl.inspect().alarm_triggers == 1
+        assert c.shutdown()
     }
 }

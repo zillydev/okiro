@@ -34,31 +34,6 @@ test "overflow in decimal, scaled units and compound sums is rejected" {
     assert parse_duration("99999999999999999999999999999999999999999s") == .None
 }
 
-test "duration labels and rounded statistics" {
-    assert format_duration(0) == "0s"
-    assert format_duration(30) == "30s"
-    assert format_duration(60) == "1m"
-    assert format_duration(2700) == "45m"
-    assert format_duration(3600) == "1h"
-    assert format_duration(5097) == "1h 24m"
-    assert format_duration(90000) == "25h"
-    assert format_stats(Stats {}) == "0 sessions · 0.0h total"
-    assert format_stats(Stats { session_count: 1, total_run_time_secs: 179 }) == "1 session · 0.0h total"
-    assert format_stats(Stats { session_count: 1, total_run_time_secs: 180 }) == "1 session · 0.1h total"
-    assert format_stats(Stats { session_count: 2, total_run_time_secs: 3599 }) == "2 sessions · 1.0h total"
-    assert format_stats(Stats { session_count: 12, total_run_time_secs: 161381 }) == "12 sessions · 44.8h total"
-    assert format_stats(Stats { session_count: 1, total_run_time_secs: MAX_SECS }) == "1 session · 5124095576030431.0h total"
-}
-
-test "proof positive seconds round trip and compact labels discard less than a minute" {
-    verify.property(.{ seed: 132, trials: 1000 }) { mut t =>
-        let secs = t.uint_span(1u64, MAX_SECS)
-        let label = format_duration(secs).replace(" ", "")
-        let shown = if secs < 60 { secs } else { secs - secs % 60 }
-        parse_duration(duration_text(.Timed(secs))) == .Some(.Timed(secs)) && parse_duration(label) == .Some(.Timed(shown))
-    }
-}
-
 test "proof compound durations preserve every second and reject duplicate units" {
     verify.property(.{ seed: 747, trials: 1000 }) { mut t =>
         let h = t.uint_span(0u64, 1000000u64)

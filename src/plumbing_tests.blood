@@ -1,0 +1,55 @@
+namespace okiro
+
+test "only an empty invocation starts the daemon and only the two internal flags reach it" {
+    assert invocation([]) == .Run
+    assert invocation(["--toggle"]) == .Toggle
+    assert invocation(["--bar-sync"]) == .BarSync
+    for arg in ["", "daemon", "--help", "--version", "toggle", "bar-sync", "start", "end", "extend",
+        "reload", "status", "stats", "reset-stats", "--config", "--socket", "-V", "-h"] {
+        assert invocation([arg.clone()]) == .Invalid
+    }
+    assert invocation(["--toggle", "--bar-sync"]) == .Invalid
+    assert invocation(["--bar-sync", ""]) == .Invalid
+}
+
+test "socket requests validate arguments and sync replays exactly one icon" {
+    provide { InMemory } {
+        let c = Engine.startup()
+        let idle = SimulationControl.inspect().batch
+        assert idle == ["--set", "okiro", "icon=󰒲", "icon.color=0xffa6adc8", "label=", "label.drawing=off"]
+        assert request(mut c, "[\"--toggle\"]").ok
+        let active = SimulationControl.inspect()
+        assert active.batch == ["--set", "okiro", "icon=󰅶", "icon.color=0xfff9e2af", "label=", "label.drawing=off"]
+        let before = c.state.clone()
+        for invalid in ["{", "[]", "[\"daemon\"]", "[\"--toggle\", \"extra\"]", "[\"toggle\"]", "[1]"] {
+            assert !request(mut c, invalid).ok
+            assert c.state == before
+        }
+        assert request(mut c, "[\"--bar-sync\"]").ok
+        assert c.state == before && SimulationControl.inspect().batch == active.batch
+        assert SimulationControl.inspect().batches == active.batches + 1
+        assert request(mut c, "[\"--toggle\"]").ok
+        assert SimulationControl.inspect().batch == idle && SimulationControl.inspect().alarm_triggers == 0
+        assert c.shutdown()
+    }
+}
+
+test "monotonic tick preserves fractional seconds and catches up after a delay" {
+    provide { InMemory } {
+        let c = Engine.startup()
+        let origin = 400000000u64
+        let anchor = origin
+        c.dispatch(.ReloadConfig(Config { default_duration: .Timed(5) }))
+        c.toggle()
+        advance(mut c, mut anchor, origin + 999999999)
+        assert c.state.now_secs == 0
+        advance(mut c, mut anchor, origin + 2800000000)
+        assert c.state.now_secs == 2 && anchor == origin + 2000000000
+        advance(mut c, mut anchor, origin + 3100000000)
+        assert c.state.session is .ActiveTimed { remaining_secs: 2, .. }
+        advance(mut c, mut anchor, origin + 28800000000000)
+        assert c.state.session == .Idle && c.state.now_secs == 28800
+        assert SimulationControl.inspect().active.is_empty()
+        assert c.shutdown()
+    }
+}

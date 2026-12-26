@@ -41,52 +41,13 @@ test "bar wire format preserves individual arguments and rejects overflow" {
     assert bar_message([large]).is_none()
 }
 
-test "disk store atomically replaces state and recovers from invalid JSON" {
-    provide { std.sys.Host } {
-        let root = std.sys.Fs.resolve(".blood")?
-        let temp = std.r#test.TempDir.new_in(root, "store")?
-        defer temp.close()?
-        let dir = temp.join("settings")?
-        let path = std.path.join(dir, "stats.json")
-        provide { StatsStore.Disk(dir.clone()) } {
-            assert StatsStore.load() == Stats {}
-            let state = Stats { session_count: 2, total_run_time_secs: 181, session_durations: [61, 120] }
-            assert StatsStore.save(state)
-            assert StatsStore.load() == state
-            let first = std.sys.Fs.stat(path)?
-            assert StatsStore.save(Stats {})
-            assert std.sys.Fs.stat(path)?.inode != first.inode
-            assert std.sys.Fs.list(dir)?.len() == 1
-            assert StatsStore.load() == Stats {}
-            for invalid in ["", "garbage", "{", "{\"config\":", "null", "[]", "${std.json.encode(state)}?"] {
-                std.sys.write_text(path, invalid)?
-                assert StatsStore.load() == Stats {}
-            }
-            let bad = state.clone()
-            bad.session_count = 99
-            std.sys.write_text(path, std.json.encode(bad))?
-            assert StatsStore.load() == Stats {}
-            bad.session_count = 2
-            bad.total_run_time_secs = 0
-            std.sys.write_text(path, std.json.encode(bad))?
-            assert StatsStore.load() == Stats {}
-        }
-    }
-}
-
-test "state path resolves explicit override, environment, then home" {
+test "config path resolves environment then home" {
     provide { std.sys.Env.Test } {
-        assert config_path("") == .None
-        assert state_dir("") == .None
+        assert config_path() == .None
         std.sys.Env.Test.set("HOME", "/home/example")
-        assert state_dir("") == .Some("/home/example/Library/Application Support/okiro")
-        std.sys.Env.Test.set("OKIRO_STATE_DIR", "/custom")
-        assert state_dir("") == .Some("/custom")
-        assert config_path("") == .Some("/home/example/.config/okiro/config.json")
+        assert config_path() == .Some("/home/example/.config/okiro/config.json")
         std.sys.Env.Test.set("OKIRO_CONFIG", "/custom/config.json")
-        assert config_path("") == .Some("/custom/config.json")
-        assert config_path("/explicit") == .Some("/explicit")
-        assert state_dir("/explicit") == .Some("/explicit")
+        assert config_path() == .Some("/custom/config.json")
     }
 }
 
@@ -126,14 +87,13 @@ test "isolated macOS layers start and shut down idle with sound muted" {
         std.sys.Env.Test.set("OKIRO_NO_SOUND", "1")
         let temp = std.r#test.TempDir.new_in(std.sys.Fs.resolve(".blood")?, "platform")?
         defer temp.close()?
-        provide { CoreFoundation, DarwinPower, SystemAudio, SketchyBarMach,
+        provide { CoreFoundation, DarwinPower, SketchyBarMach,
             PowerAssertions.IOKit, BatteryMonitor.IOKit, SystemSleepControl.Mac,
-            ConfigStore.Disk(temp.join("config.json")?), StatsStore.Disk(temp.path().clone()), SoundPlayer.Mac, BarSink.Mach } {
-            let c = Controller.startup()
+            ConfigStore.Disk(temp.join("config.json")?), LidSensor.IOKit, AlarmPlayer.Mac, BarSink.Mach } {
+            let c = Engine.startup()
             assert c.state.session == .Idle && !c.bar_ok && c.power_ok && c.state.battery.has_battery
-            SoundPlayer.play(.Start)
             assert c.shutdown()
-            assert !std.sys.Fs.exists(temp.join("stats.json")?)?
+            assert std.sys.Fs.list(temp.path())?.is_empty()
         }
     }
 }
@@ -148,9 +108,9 @@ test "disk config distinguishes missing files, read failures and invalid content
             assert !std.sys.Fs.exists(path)?
             std.sys.write_text(path, "{")?
             assert ConfigStore.load_config().is_err()
-            let text = "{\"sounds\":false}"
+            let text = "{\"lid_warning_sound\":false}"
             std.sys.write_text(path, text)?
-            assert ConfigStore.load_config() == .Ok(Config { sounds: false })
+            assert ConfigStore.load_config() == .Ok(Config { lid_warning_sound: false })
             assert std.sys.Fs.read_text(path)? == text
         }
         provide { ConfigStore.Disk(temp.path().clone()) } {

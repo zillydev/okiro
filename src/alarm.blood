@@ -1,0 +1,11 @@
+namespace okiro
+
+pub service AlarmPlayer {
+    fn trigger();
+    fn cancel();
+}
+
+pub layer AlarmPlayer.Mac: AlarmPlayer {
+    fn trigger() {}
+    fn cancel() {}
+}

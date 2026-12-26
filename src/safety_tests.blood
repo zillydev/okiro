@@ -1,183 +1,28 @@
 namespace okiro
 
 @derive(Copy, Eq)
-priv enum Fault { Clean, Leak, Disable, Sound, DoubleCount, Visibility }
+priv enum Fault {
+    Clean, Leak, Disable, Orphan, IgnoreCutoff, CutOnAc, CutAtZero, Reload, ResetClock, Label, Color,
+    ToggleAlarm, ClosedStart, IdleAlarm, MissClose, EarlyRepeat, MissRepeat, ExpiredAlarm,
+    MissOpen, MissEnd, MissMute, Reschedule, DoubleCount
+}
 
 @derive(Copy)
 priv struct Safety { fault: Fault = .Clean }
 
 @derive(Copy, Eq, Hash)
-priv enum Breach { None, Guard, Statistics, Lifecycle, Timer }
+priv enum Breach { None, Policy, Session, Recovery, Alarm }
 
 @derive(Eq, Hash)
 priv struct Node {
-    session: SessionState = .Idle
-    config: Config = Config {}
-    overrides: SessionOverrides = SessionOverrides {}
-    battery: BatterySnapshot = BatterySnapshot {}
-    helper: bool = false
+    state: DomainState
     breach: Breach = .None
 }
 
-priv fn Node.domain(n: Node) -> DomainState {
-    DomainState {
-        session: n.session
-        config: n.config
-        overrides: n.overrides
-        battery: n.battery
-        helper_available: n.helper
-        stats: Stats { session_count: 2, total_run_time_secs: 13, session_durations: [4, 9] }
-    }
-}
-
-// Compare full results before collapsing elapsed time and remaining time for the next edge.
-priv fn representative(session: SessionState) -> SessionState {
-    let elapsed_secs = std.num.min(session.elapsed(), 1u64)
-    match session {
-        .Idle => .Idle
-        .ActiveIndefinite { .. } => .ActiveIndefinite { started_at: 0, elapsed_secs }
-        .ActiveTimed { remaining_secs, .. } => .ActiveTimed {
-            started_at: 0, elapsed_secs, remaining_secs: std.num.min(remaining_secs, 2u64)
-        }
-    }
-}
-
-priv fn blocked(p: Config, battery: BatterySnapshot) -> bool {
-    if !battery.has_battery || battery.percent >= p.low_battery_percent { return false }
-    if battery.on_ac && p.ignore_battery_on_ac { return false }
-    p.low_battery_percent != 0
-}
-
-priv fn statistics_ok(before: SessionState, action: Action, next: DomainState, effects: Effects) -> bool {
-    let stats = next.stats
-    if action == .ResetStats { return effects.persist_needed && stats == Stats {} }
-    let duration = 0u64
-    if before != .Idle && next.session == .Idle {
-        duration = before.elapsed()
-        if action is .Tick(dt) && before is .ActiveTimed { remaining_secs, .. } {
-            duration = duration + std.num.min(dt, remaining_secs)
-        }
-    }
-    if effects.persist_needed != (duration > 0) { return false }
-    if duration == 0 {
-        return stats == Stats { session_count: 2, total_run_time_secs: 13, session_durations: [4, 9] }
-    }
-    stats == Stats { session_count: 3, total_run_time_secs: 13 + duration, session_durations: [4, 9, duration] }
-}
-
-priv fn audit(n: Node, action: Action, next: DomainState, effects: Effects) -> Breach {
-    let active = n.session != .Idle
-    let starts = !active && (action is .Start { .. } || action == .QuickToggle)
-    let config = match action {
-        .ReloadConfig(value) => value
-        _ => n.config
-    }
-    if next.config != config { return .Lifecycle }
-    let battery = match action {
-        .BatteryUpdate(value) => value
-        _ => n.battery
-    }
-    let helper = match action {
-        .SetHelperAvailable(value) => value
-        _ => n.helper
-    }
-    if battery != next.battery { return .Guard }
-    if helper != next.helper_available { return .Lifecycle }
-    if action is .ReloadConfig(_) && effects.sound != .None { return .Guard }
-    let low = blocked(next.config, next.battery)
-    if low && (active || starts) && (next.session != .Idle || effects.sound != .None) {
-        return .Guard
-    }
-    if action is .StartupRecover(orphan) {
-        if effects.clear_disable_sleep_orphan != orphan { return .Lifecycle }
-    } else if effects.clear_disable_sleep_orphan { return .Lifecycle }
-
-    let ends = action is .Shutdown | .StartupRecover(_) | .End || (action == .QuickToggle && active)
-    let expires = false
-    if n.session is .ActiveTimed { remaining_secs, .. } && action is .Tick(dt) {
-        expires = dt >= remaining_secs
-    }
-    let expected = (active || starts) && !ends && !expires && !low
-    if expected != (next.session != .Idle) { return .Lifecycle }
-    let overrides = match action {
-        _ if !expected => SessionOverrides {}
-        .ReloadConfig(_) => SessionOverrides {}
-        .Start { overrides, .. } if starts => overrides
-        .SwitchIndefinite(flags) if active => SessionOverrides {
-            keep_display: n.overrides.keep_display || flags.keep_display
-            lid: if flags.lid.is_some() { flags.lid } else { n.overrides.lid }
-        }
-        _ => n.overrides
-    }
-    if next.overrides != overrides { return .Lifecycle }
-    if action is .ReloadConfig(_) && !low && next.session != n.session { return .Timer }
-    if expected && starts {
-        let duration = match action {
-            .Start { duration, .. } => duration
-            _ => n.config.default_duration
-        }
-        match duration {
-            .Indefinite if next.session != .ActiveIndefinite { started_at: 0, elapsed_secs: 0 } => return .Timer
-            .Timed(secs) if next.session != .ActiveTimed { started_at: 0, elapsed_secs: 0, remaining_secs: secs } => return .Timer
-            _ => {}
-        }
-    }
-    if expected && n.session is .ActiveTimed { remaining_secs, .. } {
-        let left = match action {
-            .Tick(dt) => remaining_secs - dt
-            .Extend(delta) => remaining_secs + delta
-            .SwitchIndefinite(_) => 0u64
-            _ => remaining_secs
-        }
-        match next.session {
-            .ActiveTimed { remaining_secs: actual, .. } if actual == left && left > 0 => {}
-            .ActiveIndefinite { .. } if left == 0 => {}
-            _ => return .Timer
-        }
-    }
-    if !statistics_ok(n.session, action, next, effects) { return .Statistics }
-    .None
-}
-
-priv fn check_power(fault: Fault, state: DomainState, mut broken: Vec<verify.FailureId>) {
-    let policy = derive_power_policy(state)
-    let active = state.session != .Idle
-    if !active && fault == .Leak { policy.prevent_idle_display = true }
-    if !active && fault == .Disable && state.helper_available && state.config.lid_mode == .Battery {
-        policy.want_disable_sleep = true
-    }
-    let lid = state.overrides.lid ?? state.config.lid_mode
-    let display = state.overrides.keep_display || !state.config.allow_display_sleep
-    if policy.prevent_idle_system != (active && !display) ||
-        policy.prevent_idle_display != (active && display) ||
-        policy.prevent_system_sleep != (active && (lid == .AcOnly || lid == .Battery)) {
-        broken.push(verify.FailureId.invariant("power", .Custom("assertions")))
-    }
-    let allowed = active && lid == .Battery && state.helper_available
-    if policy.want_disable_sleep != allowed {
-        broken.push(verify.FailureId.invariant("power", .Custom("disable")))
-    }
-}
-
-priv fn check_bar(fault: Fault, state: DomainState) -> bool {
-    let bar = project_bar(state)
-    let active = state.session != .Idle
-    if fault == .Visibility && active { bar.icon_color = SUBTEXT }
-    let icon = if active { "󰅶" } else { "󰒲" }
-    let color = if active { "0xfff9e2af" } else { "0xffa6adc8" }
-    let show = active && state.config.show_bar_timer
-    let drawing = if show { "on" } else { "off" }
-    let seconds = match state.session {
-        .ActiveTimed { remaining_secs, .. } => remaining_secs
-        _ => state.session.elapsed()
-    }
-    let label = if show { "${seconds}s" } else { "" }
-    bar.label == label && bar.icon == icon && bar.icon_color == (if active { YELLOW } else { SUBTEXT }) &&
-        encode_bar_args(bar) == ["--set", "okiro", "icon=$icon", "icon.color=$color", "label=$label", "label.drawing=$drawing"]
-}
+priv fn sample_config() -> Config { Config { lid_warning_repeat: .Every(2) } }
 
 priv fn reload_actions(config: Config, mut out: Vec<Action>) {
-    out.push(.ReloadConfig(Config {}))
+    out.push(.ReloadConfig(sample_config()))
     for mode in [LidMode.Off, .AcOnly, .Battery] {
         let value = config
         value.lid_mode = mode
@@ -188,81 +33,197 @@ priv fn reload_actions(config: Config, mut out: Vec<Action>) {
         value.low_battery_percent = threshold
         out.push(.ReloadConfig(value))
     }
+    for repeat in [AlarmRepeat.Off, .Every(2), .Every(3)] {
+        let value = config
+        value.lid_warning_repeat = repeat
+        out.push(.ReloadConfig(value))
+    }
     let display = config
     display.allow_display_sleep = !config.allow_display_sleep
     out.push(.ReloadConfig(display))
-    let ac = config
-    ac.ignore_battery_on_ac = !config.ignore_battery_on_ac
-    out.push(.ReloadConfig(ac))
-    let sounds = config
-    sounds.sounds = !config.sounds
-    out.push(.ReloadConfig(sounds))
-    let timer = config
-    timer.show_bar_timer = !config.show_bar_timer
-    out.push(.ReloadConfig(timer))
+    let warning = config
+    warning.lid_warning_sound = !config.lid_warning_sound
+    out.push(.ReloadConfig(warning))
     let duration = config
-    duration.default_duration = if config.default_duration == .Indefinite { .Timed(2) } else { .Indefinite }
+    duration.default_duration = if config.default_duration == .Indefinite { .Timed(3) } else { .Indefinite }
     out.push(.ReloadConfig(duration))
 }
 
+priv fn expected_session(s: DomainState, action: Action, next: DomainState) -> SessionState {
+    let power = next.battery
+    let limit = next.config.low_battery_percent
+    if power.has_battery && !power.on_ac && limit != 0 && power.percent < limit { return .Idle }
+    if action is .Shutdown | .StartupRecover(_) { return .Idle }
+    if action == .QuickToggle {
+        if s.session != .Idle { return .Idle }
+        return match s.config.default_duration {
+            .Timed(n) => .ActiveTimed { started_at: s.now_secs, elapsed_secs: 0, remaining_secs: n }
+            .Indefinite => .ActiveIndefinite { started_at: s.now_secs, elapsed_secs: 0 }
+        }
+    }
+    let .Tick(dt) = action else { return s.session }
+    match s.session {
+        .Idle => .Idle
+        .ActiveTimed { remaining_secs, .. } if remaining_secs <= dt => .Idle
+        .ActiveTimed { started_at, elapsed_secs, remaining_secs } => .ActiveTimed {
+            started_at, elapsed_secs: elapsed_secs + dt, remaining_secs: remaining_secs - dt
+        }
+        .ActiveIndefinite { started_at, elapsed_secs } => .ActiveIndefinite { started_at, elapsed_secs: elapsed_secs + dt }
+    }
+}
+
+priv fn alarm_ok(s: DomainState, action: Action, next: DomainState, effects: Effects) -> bool {
+    let enabled = next.session != .Idle && next.lid_closed && next.config.lid_warning_sound
+    let fresh = enabled && !s.lid_closed && s.session != .Idle
+    let warned = enabled && (fresh || s.alarm != .Quiet)
+    let ended = next.session == .Idle && (s.session != .Idle || action == .QuickToggle)
+    let canceled = ended || action is .Shutdown | .StartupRecover(_) ||
+        (action is .ReloadConfig(_) && !next.config.lid_warning_sound) || (!next.lid_closed && s.alarm != .Quiet)
+    let expected = AlarmState.Quiet
+    let fire = fresh
+    if warned {
+        expected = .Warned
+        if next.config.lid_warning_repeat is .Every(period) {
+            let left = period
+            if s.alarm is .Armed(rem) && next.config.lid_warning_repeat == s.config.lid_warning_repeat {
+                left = rem
+            }
+            // The oracle advances one second at a time, independently of the production modulo calculation.
+            if action is .Tick(dt) {
+                for _ in 0u64..dt {
+                    left = left - 1
+                    if left == 0 {
+                        fire = true
+                        left = period
+                    }
+                }
+            }
+            expected = .Armed(left)
+        }
+    }
+    next.alarm == expected && effects.trigger_alarm == fire && effects.cancel_alarm == canceled &&
+        next.alarm_count == s.alarm_count + (if fire { 1u64 } else { 0u64 })
+}
+
+priv fn audit(s: DomainState, a: Action, next: DomainState, effects: Effects) -> Breach {
+    let config = match a { .ReloadConfig(value) => value, _ => s.config }
+    let battery = match a { .BatteryUpdate(value) => value, _ => s.battery }
+    let helper = match a { .SetHelperAvailable(value) => value, _ => s.helper_available }
+    let closed = match a { .LidUpdate(value) => value, _ => s.lid_closed }
+    let dt = match a { .Tick(value) => value, _ => 0u64 }
+    if next.config != config || next.battery != battery || next.helper_available != helper || next.lid_closed != closed {
+        return .Policy
+    }
+    if next.session != expected_session(s, a, next) || next.now_secs != s.now_secs + dt { return .Session }
+    if effects.clear_disable_sleep_orphan != (a == .StartupRecover(true)) { return .Recovery }
+    if !alarm_ok(s, a, next, effects) { return .Alarm }
+    .None
+}
+
+priv fn mutate(fault: Fault, s: DomainState, a: Action, mut next: DomainState, mut effects: Effects) {
+    match fault {
+        .Orphan => effects.clear_disable_sleep_orphan = false
+        .IgnoreCutoff if a is .BatteryUpdate(_) => next.session = s.session
+        .CutOnAc if next.battery.on_ac && next.battery.percent < next.config.low_battery_percent => next.session = .Idle
+        .CutAtZero if next.config.low_battery_percent == 0 && next.battery.has_battery => next.session = .Idle
+        .Reload if a is .ReloadConfig(_) => next.config = s.config
+        .ResetClock if a is .ReloadConfig(_) && s.session is .ActiveTimed { remaining_secs: 1, .. } => {
+            next.session = .ActiveTimed { started_at: 0, elapsed_secs: 0, remaining_secs: 3 }
+        }
+        .ToggleAlarm if a == .QuickToggle => effects.trigger_alarm = true
+        .ClosedStart if a == .QuickToggle && s.lid_closed && next.session != .Idle => next.alarm = .Armed(2)
+        .IdleAlarm if a == .LidUpdate(true) && s.session == .Idle => effects.trigger_alarm = true
+        .MissClose if a == .LidUpdate(true) => effects.trigger_alarm = false
+        .EarlyRepeat if a == .Tick(1) && s.alarm == .Armed(2) => effects.trigger_alarm = true
+        .MissRepeat if a is .Tick(_) => effects.trigger_alarm = false
+        .ExpiredAlarm if a == .Tick(2) && s.alarm == .Armed(2) && next.session == .Idle => effects.trigger_alarm = true
+        .MissOpen if a == .LidUpdate(false) => effects.cancel_alarm = false
+        .MissEnd if next.session == .Idle && s.alarm != .Quiet => effects.cancel_alarm = false
+        .MissMute if a is .ReloadConfig(_) && !next.config.lid_warning_sound && s.alarm != .Quiet => effects.cancel_alarm = false
+        .Reschedule if a is .ReloadConfig(_) && s.alarm == .Warned && next.alarm is .Armed(_) => next.alarm = .Warned
+        .DoubleCount if effects.trigger_alarm => next.alarm_count = next.alarm_count + 1
+        _ => {}
+    }
+}
+
+priv fn check_power(fault: Fault, state: DomainState, mut broken: Vec<verify.FailureId>) {
+    let policy = derive_power_policy(state)
+    let active = state.session != .Idle
+    if !active && fault == .Leak { policy.prevent_idle_display = true }
+    if !active && fault == .Disable && state.helper_available { policy.want_disable_sleep = true }
+    let lid = state.config.lid_mode
+    let display = !state.config.allow_display_sleep
+    if policy.prevent_idle_system != (active && !display) ||
+        policy.prevent_idle_display != (active && display) ||
+        policy.prevent_system_sleep != (active && (lid == .AcOnly || lid == .Battery)) {
+        broken.push(verify.FailureId.invariant("power", .Custom("assertions")))
+    }
+    if policy.want_disable_sleep != (active && lid == .Battery && state.helper_available) {
+        broken.push(verify.FailureId.invariant("power", .Custom("disable")))
+    }
+}
+
+priv fn check_bar(fault: Fault, state: DomainState) -> bool {
+    let bar = project_bar(state)
+    let active = state.session != .Idle
+    if fault == .Label { bar.label_drawing = true }
+    if fault == .Color && active { bar.icon_color = SUBTEXT }
+    let icon = if active { "󰅶" } else { "󰒲" }
+    let color = if active { "0xfff9e2af" } else { "0xffa6adc8" }
+    bar.label == "" && !bar.label_drawing && bar.icon == icon &&
+        bar.icon_color == (if active { 0xfff9e2afu32 } else { 0xffa6adc8u32 }) &&
+        encode_bar_args(bar) == ["--set", "okiro", "icon=$icon", "icon.color=$color", "label=", "label.drawing=off"]
+}
+
 impl verify.Model<Node, Action> for Safety {
-    fn init(_m: Self, mut out: Vec<Node>) { out.push(Node {}) }
+    fn init(_m: Self, mut out: Vec<Node>) {
+        out.push(Node { state: DomainState { config: sample_config() } })
+    }
 
     fn actions(_m: Self, n: Node, mut out: Vec<Action>) {
-        out.push(.Start { duration: .Indefinite, overrides: SessionOverrides {} })
-        out.push(.Start { duration: .Timed(1), overrides: SessionOverrides {} })
-        out.push(.Start { duration: .Timed(2), overrides: SessionOverrides {} })
         out.push(.QuickToggle)
-        out.push(.End)
-        out.push(.Extend(1))
-        out.push(.SwitchIndefinite(SessionOverrides {}))
-        out.push(.Tick(1))
-        out.push(.Tick(3))
-        let overrides = SessionOverrides { keep_display: true, lid: .Some(.Off) }
-        out.push(.SwitchIndefinite(overrides))
-        out.push(.Start { duration: .Timed(1), overrides })
-        out.push(.Start { duration: .Timed(2), overrides })
-        out.push(.Start { duration: .Indefinite, overrides })
-        reload_actions(n.config, mut out)
-        out.push(.SetHelperAvailable(!n.helper))
-        out.push(.ResetStats)
+        out.push(.LidUpdate(true))
+        out.push(.LidUpdate(false))
+        for dt in [0u64, 1u64, 2u64, 5u64] { out.push(.Tick(dt)) }
         out.push(.Shutdown)
         out.push(.StartupRecover(true))
         out.push(.StartupRecover(false))
+        out.push(.SetHelperAvailable(!n.state.helper_available))
         out.push(.BatteryUpdate(BatterySnapshot {}))
         for pct in [9i32, 10i32, 99i32] {
             for on_ac in [false, true] {
                 out.push(.BatteryUpdate(BatterySnapshot { has_battery: true, percent: pct, on_ac }))
             }
         }
+        reload_actions(n.state.config, mut out)
     }
 
     fn step(m: Self, n: Node, action: Action) -> Option<Node> {
-        let (next, effects) = okiro.step(n.domain(), action)
-        if m.fault == .DoubleCount && next.stats.session_count == 3 { next.stats.session_count = 4 }
-        if m.fault == .Sound && n.session != .Idle && blocked(next.config, next.battery) { effects.sound = .End }
-        .Some(Node {
-            session: representative(next.session)
-            config: next.config
-            overrides: next.overrides
-            battery: next.battery
-            helper: next.helper_available
-            breach: audit(n, action, next, effects)
-        })
+        let (next, effects) = okiro.step(n.state.clone(), action)
+        if m.fault != .Clean { mutate(m.fault, n.state, action, mut next, mut effects) }
+        let breach = audit(n.state, action, next, effects)
+        // Absolute clocks and cumulative counts cannot influence the next decision.
+        next.now_secs = 0
+        next.alarm_count = 0
+        next.session = match next.session {
+            .Idle => .Idle
+            .ActiveIndefinite { .. } => .ActiveIndefinite { started_at: 0, elapsed_secs: 0 }
+            .ActiveTimed { remaining_secs, .. } => .ActiveTimed { started_at: 0, elapsed_secs: 0, remaining_secs }
+        }
+        .Some(Node { state: next, breach })
     }
 
     fn check(m: Self, n: Node, mut broken: Vec<verify.FailureId>) {
-        let state = n.domain()
-        check_power(m.fault, state, mut broken)
-        if !check_bar(m.fault, state) {
+        check_power(m.fault, n.state, mut broken)
+        if !check_bar(m.fault, n.state) {
             broken.push(verify.FailureId.invariant("bar", .Custom("projection")))
         }
         if n.breach != .None {
             let reason = match n.breach {
-                .Guard => "cutoff"
-                .Statistics => "statistics"
-                .Lifecycle => "lifecycle"
-                .Timer => "timer"
+                .Policy => "policy"
+                .Session => "session"
+                .Recovery => "recovery"
+                .Alarm => "alarm"
                 .None => ""
             }
             broken.push(verify.FailureId.invariant("step", .Custom(reason)))
@@ -270,12 +231,13 @@ impl verify.Model<Node, Action> for Safety {
     }
 }
 
-test "proof reachable sessions obey power, cutoff, statistics and projection invariants" {
+test "proof reachable sessions obey assertion, sleep, battery, alarm, reload and icon invariants" {
     let spec = verify.spec<Safety, Node, Action>(Safety {})
     let graph = spec.explore(.{ name: "sessions" })
-    // For each of 96 policy/helper combinations, 42 battery/guard cases allow idle and 33 allow 12 active variants.
-    assert graph.states_len() == 42048
-    assert graph.generated_edges() == 42048 * 37
+    // Each of 24 policies has 21 battery cases at idle and 18 when active.
+    // Lid and alarm variants number 12 idle, 18 indefinite and 15, 17, 18 as the timed session advances.
+    assert graph.states_len() == 35424
+    assert graph.generated_edges() == 35424 * 31
 }
 
 priv fn reject(fault: Fault, op: str, reason: str) needs { std.test.Asserts } {
@@ -284,10 +246,22 @@ priv fn reject(fault: Fault, op: str, reason: str) needs { std.test.Asserts } {
     verify.breaks(reason, result.verdict, .{ op: .Some(op.clone()), kind: .Some(.Custom(reason.clone())) }).assert_caught()
 }
 
-test "proof mutation gates catch unsafe power, audible cutoff, double counting and wrong bar projection" {
+test "proof mutations expose assertion leaks, unsafe restoration, cutoff, reload and icon failures" {
     reject(.Leak, "power", "assertions")
     reject(.Disable, "power", "disable")
-    reject(.Sound, "step", "cutoff")
-    reject(.DoubleCount, "step", "statistics")
-    reject(.Visibility, "bar", "projection")
+    reject(.Orphan, "step", "recovery")
+    reject(.IgnoreCutoff, "step", "session")
+    reject(.CutOnAc, "step", "session")
+    reject(.CutAtZero, "step", "session")
+    reject(.Reload, "step", "policy")
+    reject(.ResetClock, "step", "session")
+    reject(.Label, "bar", "projection")
+    reject(.Color, "bar", "projection")
+}
+
+test "proof mutations expose false, missed, mistimed, uncanceled and miscounted alarms" {
+    for fault in [Fault.ToggleAlarm, .ClosedStart, .IdleAlarm, .MissClose, .EarlyRepeat,
+        .MissRepeat, .ExpiredAlarm, .MissOpen, .MissEnd, .MissMute, .Reschedule, .DoubleCount] {
+        reject(fault, "step", "alarm")
+    }
 }

@@ -1,41 +1,39 @@
 namespace okiro
 
-priv fn finish_cli(reply: Reply) -> u8 needs { std.sys.Stdio } {
-    if !reply.ok {
-        std.sys.Stdio.eprintln("okiro: ${reply.output}")
-        return 1u8
+@derive(Copy, Eq)
+enum Invocation { Run, Toggle, BarSync, Invalid }
+
+fn invocation(args: Vec<str>) -> Invocation {
+    if args.is_empty() { return .Run }
+    if args.len() != 1 { return .Invalid }
+    match args[0] {
+        "--toggle" => .Toggle
+        "--bar-sync" => .BarSync
+        _ => .Invalid
     }
-    if reply.output.is_empty() { return 0u8 }
-    try {
-        std.sys.Stdio.write_out("${reply.output}\n")?
-        0u8
-    } catch {
-        std.sys.IoError { .. } => 1u8
-    }
+}
+
+priv fn exit_code(reply: Reply) -> u8 needs { std.sys.Stdio } {
+    if reply.ok { return 0u8 }
+    std.sys.Stdio.eprintln("okiro: ${reply.output}")
+    1u8
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, LocalIpc } {
-        let parsed = invocation(std.os.args())
-        if parsed is .Err(message) { return finish_cli(rejected(message.clone())) }
-        let .Ok(options) = move parsed else { return 1u8 }
-        let args = options.args
-        if args.len() == 1 {
-            if args[0] is "--help" | "-h" { return finish_cli(Reply { output: HELP }) }
-            if args[0] is "--version" | "-V" { return finish_cli(Reply { output: "okiro 0.1.0" }) }
+        let args = std.os.args()
+        let mode = invocation(args)
+        if mode == .Invalid {
+            std.sys.Stdio.eprintln("okiro: invalid arguments")
+            return 2u8
         }
-        let path = if options.socket.is_empty() {
-            std.sys.Env.var("OKIRO_SOCKET") ?? "/tmp/okiro-${LocalIpc.uid()}.sock"
-        } else { options.socket }
-        if args.len() == 1 && args[0] == "daemon" {
-            let .Some(config) = config_path(options.config) else { return finish_cli(rejected("cannot resolve config path")) }
-            provide { CoreFoundation, DarwinPower, SystemAudio, SketchyBarMach,
-                PowerAssertions.IOKit, BatteryMonitor.IOKit, SystemSleepControl.Mac,
-                ConfigStore.Disk(config.clone()), StatsStore.Disk(options.directory), SoundPlayer.Mac, BarSink.Mach } {
-                return finish_cli(run_daemon(path, config))
-            }
+        let path = std.sys.Env.var("OKIRO_SOCKET") ?? "/tmp/okiro-${LocalIpc.uid()}.sock"
+        if mode != .Run { return exit_code(exchange(path, args)) }
+        let .Some(config) = config_path() else { return exit_code(rejected("cannot resolve config path")) }
+        provide { CoreFoundation, DarwinPower, SketchyBarMach,
+            PowerAssertions.IOKit, BatteryMonitor.IOKit, SystemSleepControl.Mac,
+            ConfigStore.Disk(config.clone()), LidSensor.IOKit, AlarmPlayer.Mac, BarSink.Mach } {
+            exit_code(run_daemon(path, config))
         }
-        if parse_command(args) is .Invalid(message) { return finish_cli(rejected(message.clone())) }
-        finish_cli(exchange(path, args))
     }
 }

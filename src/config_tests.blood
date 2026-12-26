@@ -1,12 +1,12 @@
 namespace okiro
 
-test "strict config supplies defaults and decodes all seven fields" {
+test "strict config supplies defaults and decodes all six fields" {
     assert parse_config("{}") == .Ok(Config {})
-    assert parse_config(" \t{\r\n \"sounds\" : false }\n") == .Ok(Config { sounds: false })
-    let text = "{\"default_duration\":\"1h30m\",\"allow_display_sleep\":false,\"lid_mode\":\"ac\",\"low_battery_percent\":99,\"ignore_battery_on_ac\":false,\"sounds\":false,\"show_bar_timer\":true}"
+    assert parse_config(" \t{\r\n \"lid_warning_sound\" : false }\n") == .Ok(Config { lid_warning_sound: false })
+    let text = "{\"default_duration\":\"1h30m\",\"allow_display_sleep\":false,\"lid_mode\":\"ac\",\"low_battery_percent\":99,\"lid_warning_repeat\":\"1h2m3s\",\"lid_warning_sound\":false}"
     assert parse_config(text) == .Ok(Config {
         default_duration: .Timed(5400), allow_display_sleep: false, lid_mode: .AcOnly,
-        low_battery_percent: 99, ignore_battery_on_ac: false, sounds: false, show_bar_timer: true
+        low_battery_percent: 99, lid_warning_repeat: .Every(3723), lid_warning_sound: false
     })
     assert parse_config("{\"low_battery_percent\":0}") == .Ok(Config { low_battery_percent: 0 })
     assert parse_config("{\"default_duration\":\"indefinite\",\"lid_mode\":\"battery\"}") == .Ok(Config {})
@@ -14,16 +14,16 @@ test "strict config supplies defaults and decodes all seven fields" {
 }
 
 test "strict config names unknown and duplicate keys after decoding escapes" {
-    for key in ["showBarTimer", "sound", "lid", "unknown", "SOUNDS"] {
+    for key in ["ignore_battery_on_ac", "sounds", "show_bar_timer", "unknown", "LID_MODE"] {
         assert parse_config("{\"$key\":false}") == .Err("unknown config key '$key'")
     }
-    assert parse_config("{\"sounds\":false,\"sounds\":true}") == .Err("duplicate config key 'sounds'")
-    assert parse_config("{\"sounds\":true,\"\\u0073ounds\":true}") == .Err("duplicate config key 'sounds'")
+    assert parse_config("{\"lid_warning_sound\":false,\"lid_warning_sound\":true}") == .Err("duplicate config key 'lid_warning_sound'")
+    assert parse_config("{\"lid_warning_sound\":true,\"lid\\u005fwarning_sound\":true}") == .Err("duplicate config key 'lid_warning_sound'")
     assert parse_config("{\"a\\\"b\":null}") == .Err("unknown config key 'a\"b'")
 }
 
 test "strict config rejects type coercion, invalid modes and invalid durations" {
-    for key in ["allow_display_sleep", "ignore_battery_on_ac", "sounds", "show_bar_timer"] {
+    for key in ["allow_display_sleep", "lid_warning_sound"] {
         for value in ["\"true\"", "1", "0", "null", "[]", "{}"] {
             assert parse_config("{\"$key\":$value}").is_err()
         }
@@ -33,6 +33,7 @@ test "strict config rejects type coercion, invalid modes and invalid durations" 
     }
     for value in ["\"inf\"", "\"0s\"", "\"1m2h\"", "\"30\"", "\"-1h\"", "\"18446744073709551616s\"", "30", "false", "null"] {
         assert parse_config("{\"default_duration\":$value}").is_err()
+        assert parse_config("{\"lid_warning_repeat\":$value}").is_err()
     }
     for value in ["\"AC\"", "\"AcOnly\"", "\"on\"", "null", "true", "1"] {
         assert parse_config("{\"lid_mode\":$value}").is_err()
@@ -40,9 +41,31 @@ test "strict config rejects type coercion, invalid modes and invalid durations" 
 }
 
 test "strict config requires a single well formed JSON object" {
-    for invalid in ["", " ", "null", "\"{}\"", "[]", "false", "3", "{", "{sounds:true}", "{\"sounds\":}",
-        "{\"sounds\":true,}", "{\"sounds\":true \"lid_mode\":\"ac\"}", "{} garbage", "{}{}", "{} 0", "{}\x00",
+    for invalid in ["", " ", "null", "\"{}\"", "[]", "false", "3", "{", "{lid_warning_sound:true}", "{\"lid_warning_sound\":}",
+        "{\"lid_warning_sound\":true,}", "{\"lid_warning_sound\":true \"lid_mode\":\"ac\"}", "{} garbage", "{}{}", "{} 0", "{}\x00",
         "{\"lid_mode\":\"a\\qc\"}", "{\"lid_mode\":\"\\uD800\"}", "{\"low_battery_percent\":01}"] {
         assert parse_config(invalid).is_err()
+    }
+}
+
+test "durations distinguish one-shot warnings from indefinite sessions" {
+    assert parse_config("{\"lid_warning_repeat\":\"off\"}") == .Ok(Config { lid_warning_repeat: .Off })
+    assert parse_config("{\"lid_warning_repeat\":\"indefinite\"}").is_err()
+    assert parse_config("{\"default_duration\":\"off\"}").is_err()
+    for key in ["lid_warning_repeat", "default_duration"] {
+        assert parse_config("{\"$key\":\"1h\",\"$key\":\"1h\"}").is_err()
+        for invalid in ["0", "0s", "0h0m", "0m0s", "OFF", "", "2m2m", "18446744073709551616s"] {
+            assert parse_config("{\"$key\":\"$invalid\"}").is_err()
+        }
+    }
+}
+
+test "proof config durations round trip every generated second and reject duplicate members" {
+    verify.property(.{ seed: 834, trials: 1000 }) { mut t =>
+        let seconds = t.uint_span(1u64, MAX_SECS)
+        let pct = t.uint_span(0u64, 99u64).to_i32()
+        let fields = "\"default_duration\":\"${seconds}s\",\"lid_warning_repeat\":\"${seconds}s\",\"low_battery_percent\":$pct"
+        let expected = Config { default_duration: .Timed(seconds), lid_warning_repeat: .Every(seconds), low_battery_percent: pct }
+        parse_config("{$fields}") == .Ok(expected) && parse_config("{$fields,$fields}").is_err()
     }
 }

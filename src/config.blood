@@ -39,13 +39,19 @@ pub fn parse_config(text: str) -> Result<Config, str> {
                 if pct < 0 || pct > 99 { return .Err("$key must be between 0 and 99") }
                 config.low_battery_percent = pct.to_i32()
             }
-            "allow_display_sleep" | "ignore_battery_on_ac" | "sounds" | "show_bar_timer" => {
+            "allow_display_sleep" | "lid_warning_sound" => {
                 let .Bool(enabled) = value else { return .Err("$key must be a boolean") }
-                match key {
-                    "allow_display_sleep" => config.allow_display_sleep = enabled
-                    "ignore_battery_on_ac" => config.ignore_battery_on_ac = enabled
-                    "sounds" => config.sounds = enabled
-                    _ => config.show_bar_timer = enabled
+                if key == "allow_display_sleep" { config.allow_display_sleep = enabled }
+                else { config.lid_warning_sound = enabled }
+            }
+            "lid_warning_repeat" => {
+                let .Str(input) = value else { return .Err("$key must be a string") }
+                if input == "off" { config.lid_warning_repeat = .Off }
+                else {
+                    let .Some(.Timed(secs)) = parse_duration(input) else {
+                        return .Err("$key must be off or a positive duration such as 5s")
+                    }
+                    config.lid_warning_repeat = .Every(secs)
                 }
             }
             _ => return .Err("unknown config key '$key'")
@@ -58,8 +64,7 @@ pub service ConfigStore {
     fn load_config() -> Result<Config, str>;
 }
 
-fn config_path(explicit: str) -> Option<str> needs { std.sys.Env } {
-    if !explicit.is_empty() { return .Some(explicit.clone()) }
+fn config_path() -> Option<str> needs { std.sys.Env } {
     if std.sys.Env.var("OKIRO_CONFIG") is .Some(path) && !path.is_empty() { return .Some(path.clone()) }
     let .Some(home) = std.sys.Env.var("HOME") else { return .None }
     if home.is_empty() { return .None }

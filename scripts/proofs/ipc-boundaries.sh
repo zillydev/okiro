@@ -6,14 +6,18 @@ printf 'protected\n' >"$OKIRO_SOCKET"
 reject_daemon "unsafe or inaccessible"
 grep -qx protected "$OKIRO_SOCKET"
 rm "$OKIRO_SOCKET"
-reject_daemon "103 bytes" --socket "$TMP/$(printf '%0104d' 0)"
+short_path=$OKIRO_SOCKET
+OKIRO_SOCKET="$TMP/$(printf '%0104d' 0)"
+reject_daemon "103 bytes"
+OKIRO_SOCKET=$short_path
 
 python3 - <<'PY'
 import os, socket
 with socket.socket(socket.AF_UNIX) as stale:
     stale.bind(os.environ["OKIRO_SOCKET"])
 PY
-start_daemon --socket "$OKIRO_SOCKET"
+echo '{"default_duration":"1h30m","low_battery_percent":0}' >"$OKIRO_CONFIG"
+start_daemon
 python3 - <<'PY'
 import json, os, socket, struct
 
@@ -38,12 +42,12 @@ for body in (b"\xff", b"not-json", b"[]", b'["daemon"]'):
             assert 0 < length <= 1048576
             assert json.loads(stream.read(length))["ok"] is False
 with connect() as peer:
-    peer.sendall(struct.pack("!I", 10) + b'["status"]')
+    body = b'["--bar-sync"]'
+    peer.sendall(struct.pack("!I", len(body)) + body)
 PY
-status_matches '.state == "idle"'
-echo '{"default_duration":"1h30m","low_battery_percent":0}' >"$OKIRO_CONFIG"
-"$BIN" reload
-"$BIN" toggle
-status_matches '.state == "active_timed" and .remaining_secs + .elapsed_secs == 5400'
+"$BIN" --bar-sync
+check_assertion "$PID" none
+"$BIN" --toggle
+check_assertion "$PID" PreventUserIdleSystemSleep
 stop_daemon INT
 echo "ipc-boundaries passed (path safety, stale recovery, bounded frames and SIGINT cleanup)"
